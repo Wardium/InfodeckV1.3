@@ -1,7 +1,15 @@
 /*
  * ============================================================================
- *  TRUCK INFODECK — ESP32-S3-WROOM (v1.4 — Animations, Fade & Smart Remote Start)
- *  2005 Ford Super Duty (ZF6 Manual, 3.73 Diffs, Optional ProCharger Mode)
+ *  TRUCK INFODECK — ESP32-S3-WROOM (v1.5)
+ *  2005 Ford Super Duty (ZF6 Manual, 3.73 Diffs, ProCharger Wi-Fi + OBD BLE)
+ *
+ *  v1.5 Updates:
+ *   - Relays 1 & 2 default to Active-LOW (turn ON to negative / GND) with glitch-free boot init
+ *   - GPIO 9 (PIN 1) Parking Brake remote-start safety interlock (must be grounded to start/run)
+ *   - Live Diagnostic Test Mode cycling real OBD rate, ProCharger Wi-Fi, Gear R/S & inputs
+ *   - Startup OBD Connecting -> "OBD CONNECTION SUCCESSFUL!" screen flow
+ *   - Non-blocking ProCharger Wi-Fi STA scan coexisting with OBD BLE (no BLE disconnect)
+ *   - Editable ProCharger SSID, Per-Gear RPM/Speed ranges, Blinker sensitivity & expanded WebUI
  * ============================================================================
  */
 
@@ -25,14 +33,15 @@ static uint16_t blinkClickCount      = 0;
 static uint32_t secLedLastMs         = 0;
 static uint32_t engineLowVoltStartMs = 0;
 
-static uint8_t  lockPulseCount   = 0;
-static uint32_t lockFirstPulseMs = 0;
-static bool     prevLockState    = false;
-static bool     prevDoorState    = false;
-static bool     prevBlinkState   = false;
-static bool     prevNeutralState = false;
+static uint8_t  lockPulseCount     = 0;
+static uint32_t lockFirstPulseMs   = 0;
+static bool     prevLockState      = false;
+static bool     prevDoorState      = false;
+static bool     prevBlinkState     = false;
+static bool     prevNeutralState   = false;
+static bool     prevParkBrakeState = false;
 
-// Computes blinker volume: clicks 1..5 full volume, next 3 fade smoothly down to quietVol
+// Computes blinker volume: clicks 1..loudClicks full volume, fadeClicks smoothly down to quietVol
 static uint8_t computeBlinkerVolume(uint16_t clickNum) {
   uint8_t loud  = cfg.dfVolume;
   uint8_t quiet = min(cfg.blinkQuietVol, loud);
@@ -49,10 +58,8 @@ static uint8_t computeBlinkerVolume(uint16_t clickNum) {
 
 void setup() {
   loadDefaultConfig();
-  pinMode(PIN_RLY_IGN, OUTPUT);
-  pinMode(PIN_RLY_START, OUTPUT);
-  setRelay(PIN_RLY_IGN, false, rlyIgnState);
-  setRelay(PIN_RLY_START, false, rlyStartState);
+  // Safe glitch-free relay initialization (pre-loads OFF level before setting OUTPUT)
+  initRelayPinsSafe();
 
   bootResetReason = esp_reset_reason();
 
@@ -61,15 +68,15 @@ void setup() {
   while (!Serial && !hasElapsed(serWait, 2000)) delay(10);
 
   Serial.println("\n============================================================");
-  Serial.println("   TRUCK INFODECK — ESP32-S3-WROOM BOOT DIAGNOSTICS (v1.4)  ");
+  Serial.println("   TRUCK INFODECK — ESP32-S3-WROOM BOOT DIAGNOSTICS (v1.5)  ");
   Serial.println("============================================================");
   LOGF("BOOT", "Reset Reason : %s (%d)", resetReasonShort(bootResetReason), (int)bootResetReason);
   LOGF("BOOT", "Chip         : %s rev %d | %d MHz", ESP.getChipModel(), ESP.getChipRevision(), ESP.getCpuFreqMHz());
   LOGF("BOOT", "Flash / Heap : %u KB flash | %u B free heap", ESP.getFlashChipSize() / 1024, ESP.getFreeHeap());
 
   loadConfig();
-  setRelay(PIN_RLY_IGN, false, rlyIgnState);
-  setRelay(PIN_RLY_START, false, rlyStartState);
+  // Re-enforce OFF state using loaded relay polarity from NVS
+  initRelayPinsSafe();
 
   pinMode(PIN_LED_RED, OUTPUT);
   pinMode(PIN_LED_GREEN, OUTPUT);
@@ -85,7 +92,7 @@ void setup() {
   scanI2CBus();
   if (lcdFound) {
     lcd.init();
-    initLcdAnimations(); // Load custom wave glyphs into LCD CGRAM
+    initLcdAnimations();
     setLcdBacklight(false);
     LOGF("LCD", "Initialized 16x2 LCD at 0x%02X (Wave glyphs loaded)", LCD_I2C_ADDR);
   }
@@ -103,8 +110,8 @@ void setup() {
   baselineVolts = readBatteryVoltage();
   lastBaselineMs = millis();
   readPhotoresistorSafe(true);
-  LOGF("SENS", "Initial 12V=%.2fV (raw=%dmV) | LDR=%d (%s)",
-       battVolts, rawVoltMv, cachedLdrRaw, cachedIsDay ? "DAY" : "NIGHT");
+  LOGF("SENS", "Initial 12V=%.2fV (raw=%dmV) | LDR=%d (%s) | RlyActHigh=%d",
+       battVolts, rawVoltMv, cachedLdrRaw, cachedIsDay ? "DAY" : "NIGHT", cfg.relayActiveHigh);
 
   setupWebRoutes();
   touchActivity();
@@ -130,39 +137,43 @@ void loop() {
 
   bool graceActive = inWifiConnectGrace();
 
-  // 2. Staggered Task A: Digital Inputs (FROZEN when Test Mode is enabled)
+  // 2. Staggered Task A: Digital Inputs (FROZEN when Bench Simulator Mode is enabled)
   if (hasElapsed(lastInputPollMs, INPUT_POLL_MS)) {
     lastInputPollMs = millis();
 
-    bool doorOpen, neutralOn, blinkOn, lockOn;
+    bool doorOpen, neutralOn, parkBrakeOn, blinkOn, lockOn;
 
     if (sim.enabled) {
       applySimulatedInputs();
-      doorOpen  = inDoor.stableState;
-      neutralOn = inNeutral.stableState;
-      blinkOn   = inBlinker.stableState;
-      lockOn    = inLock.stableState;
+      doorOpen    = inDoor.stableState;
+      neutralOn   = inNeutral.stableState;
+      parkBrakeOn = inParkBrake.stableState;
+      blinkOn     = inBlinker.stableState;
+      lockOn      = inLock.stableState;
     } else {
-      doorOpen  = updateDebounced(inDoor);
-      neutralOn = updateDebounced(inNeutral);
-      blinkOn   = updateDebounced(inBlinker);
-      lockOn    = updateDebounced(inLock);
+      doorOpen    = updateDebounced(inDoor);
+      neutralOn   = updateDebounced(inNeutral);
+      parkBrakeOn = updateDebounced(inParkBrake);
+      blinkOn     = updateDebounced(inBlinker, cfg.blinkDebounceMs);
+      lockOn      = updateDebounced(inLock);
 
       if (simJustExited) {
-        simJustExited    = false;
-        prevDoorState    = doorOpen;
-        prevNeutralState = neutralOn;
-        prevBlinkState   = blinkOn;
-        prevLockState    = lockOn;
-        lockPulseCount   = 0;
-        blinkClickCount  = 0;
+        simJustExited      = false;
+        prevDoorState      = doorOpen;
+        prevNeutralState   = neutralOn;
+        prevParkBrakeState = parkBrakeOn;
+        prevBlinkState     = blinkOn;
+        prevLockState      = lockOn;
+        lockPulseCount     = 0;
+        blinkClickCount    = 0;
       }
     }
 
-    if (doorOpen != prevDoorState)       LOGF("INPUT", "DOOR (GPIO %d) -> %s", PIN_DOOR, doorOpen ? "OPEN" : "CLOSED");
-    if (neutralOn != prevNeutralState) { LOGF("INPUT", "NEUTRAL (GPIO %d) -> %s", PIN_N_SENSE, neutralOn ? "NEUTRAL" : "IN_GEAR"); prevNeutralState = neutralOn; }
-    if (blinkOn != prevBlinkState)       LOGF("INPUT", "BLINKER (GPIO %d) -> %s", PIN_BLINKER, blinkOn ? "HIGH" : "LOW");
-    if (lockOn != prevLockState)         LOGF("INPUT", "LOCK (GPIO %d) -> %s", PIN_LOCK, lockOn ? "PULSE_HIGH" : "LOW");
+    if (doorOpen != prevDoorState)           LOGF("INPUT", "DOOR (GPIO %d) -> %s", PIN_DOOR, doorOpen ? "OPEN" : "CLOSED");
+    if (neutralOn != prevNeutralState)     { LOGF("INPUT", "NEUTRAL (GPIO %d) -> %s", PIN_N_SENSE, neutralOn ? "NEUTRAL" : "IN_GEAR"); prevNeutralState = neutralOn; }
+    if (parkBrakeOn != prevParkBrakeState) { LOGF("INPUT", "PARK BRAKE (GPIO %d) -> %s", PIN_PARK_BRAKE, parkBrakeOn ? "SET" : "RELEASED"); prevParkBrakeState = parkBrakeOn; }
+    if (blinkOn != prevBlinkState)           LOGF("INPUT", "BLINKER (GPIO %d) -> %s", PIN_BLINKER, blinkOn ? "ACTIVE" : "IDLE");
+    if (lockOn != prevLockState)             LOGF("INPUT", "LOCK (GPIO %d) -> %s", PIN_LOCK, lockOn ? "PULSE_HIGH" : "LOW");
 
     // Lock Pulse Sequence Detector
     if (lockOn && !prevLockState) {
@@ -181,13 +192,13 @@ void loop() {
     }
     prevLockState = lockOn;
 
-    // Door Open Chime: repeats cleanly every 1.33s at full configured volume
+    // Door Open Chime: repeats cleanly at full configured volume
     if (doorOpen) {
       touchActivity();
       if (!prevDoorState) {
         playDfTrack(cfg.doorFolder, cfg.doorTrack, cfg.dfVolume);
         doorAudioLastMs = millis();
-        if (sysMode == SYS_OFF_AWAKE && (!sim.enabled || sim.screenOverride == SIM_SCR_AUTO)) {
+        if (sysMode == SYS_OFF_AWAKE && !cfg.liveTestMode && (!sim.enabled || sim.screenOverride == SIM_SCR_AUTO)) {
           startGreeting();
         }
       } else if (hasElapsed(doorAudioLastMs, cfg.doorTrackMs)) {
@@ -197,15 +208,20 @@ void loop() {
     }
     prevDoorState = doorOpen;
 
-    // Blinker Audio Trigger: 5 loud clicks -> smooth 3-click fade -> stays quiet
-    if (blinkOn && !prevBlinkState && hasElapsed(blinkAudioLastMs, cfg.blinkTrackMs)) {
+    // Blinker Audio Trigger with Configurable Edge Mode & Sensitivity
+    bool blinkTrig = false;
+    if (cfg.blinkTriggerMode == 0)      blinkTrig = (blinkOn && !prevBlinkState);  // Rising (ON)
+    else if (cfg.blinkTriggerMode == 1) blinkTrig = (blinkOn != prevBlinkState);   // Both (ON + OFF)
+    else                                blinkTrig = (!blinkOn && prevBlinkState);  // Falling (OFF)
+
+    if (blinkTrig && hasElapsed(blinkAudioLastMs, cfg.blinkTrackMs)) {
       touchActivity();
       if (blinkClickCount > 0 && hasElapsed(blinkAudioLastMs, cfg.blinkResetMs)) {
-        blinkClickCount = 0; // Blinker had been turned off -> restart loud
+        blinkClickCount = 0;
       }
       blinkClickCount++;
       uint8_t vol = computeBlinkerVolume(blinkClickCount);
-      LOGF("BLINK", "Click #%u -> vol=%u", blinkClickCount, vol);
+      LOGF("BLINK", "Click #%u -> vol=%u (db=%ums, mode=%u)", blinkClickCount, vol, cfg.blinkDebounceMs, cfg.blinkTriggerMode);
       playDfTrack(cfg.blinkFolder, cfg.blinkTrack, vol);
       blinkAudioLastMs = millis();
     } else if (!blinkOn && blinkClickCount > 0 && hasElapsed(blinkAudioLastMs, cfg.blinkResetMs)) {
@@ -231,17 +247,20 @@ void loop() {
   if (hasElapsed(lastHeartbeatMs, DEBUG_HEARTBEAT_MS)) {
     lastHeartbeatMs = millis();
     int sta = wifiActive ? WiFi.softAPgetStationNum() : 0;
-    LOGF("STAT", "B#%lu(%s) | %s%s | WiFi=%d(sta=%d) | %.2fV | LDR=%d | D=%d N=%d B=%d L=%d | OBD=%d | Heap=%u",
+    LOGF("STAT", "B#%lu(%s) | %s%s%s | AP=%d(sta=%d) | %.2fV | LDR=%d | D=%d N=%d P=%d B=%d L=%d | OBD=%d(%.1fHz) | PC=%d(%ddBm) | Heap=%u",
          (unsigned long)bootCount, resetReasonShort(bootResetReason), modeToStr(sysMode),
          sim.enabled ? "[SIM]" : "",
+         cfg.liveTestMode ? "[LIVE]" : "",
          wifiActive, sta, battVolts, cachedLdrRaw,
-         inDoor.stableState, inNeutral.stableState, inBlinker.stableState, inLock.stableState,
-         obdHasSignal(), ESP.getFreeHeap());
+         inDoor.stableState, inNeutral.stableState, inParkBrake.stableState,
+         inBlinker.stableState, inLock.stableState,
+         obdHasSignal(), obd.updateHz, pcWifiFound, pcWifiRssi, ESP.getFreeHeap());
   }
 
-  // 6. Test Mode Manual LCD Screen Override
+  // 6. Bench Simulator Manual LCD Screen Override
   if (sim.enabled && sim.screenOverride != SIM_SCR_AUTO) {
     updateObdBle();
+    updateProchargerWifiScan();
     updateFuelAndGear();
     renderSimScreenOverride();
     delay(2);
@@ -256,15 +275,28 @@ void loop() {
   }
 
   if (sysMode == SYS_OFF_AWAKE) {
-    // Finish any Turn-Off curtain animation before running idle/greeting logic
-    if (!updateLcdAnimation()) {
+    updateProchargerWifiScan();
+    if (sim.enabled) {
+      updateObdBle();
+      updateFuelAndGear();
+    }
+
+    if (cfg.liveTestMode && !isLcdAnimActive() && !greetActive) {
+      renderLiveTestLcd();
+    } else if (!updateLcdAnimation()) {
       updateGreetingAnimation();
     }
 
     if ((baselineVolts - battVolts) >= cfg.keyDropVolts && battVolts > 9.5f) {
       LOGF("VOLT", "Key-ON voltage drop (base=%.2fV -> now=%.2fV)", baselineVolts, battVolts);
       touchActivity();
-      if (!lcdBacklightOn) setLcdBacklight(true);
+      if (!lcdBacklightOn) {
+        setLcdBacklight(true);
+        if (!cfg.liveTestMode && !greetActive && !isLcdAnimActive()) {
+          lcdWriteLine(0, "KEY ON - READY  ");
+          lcdWriteLine(1, "WAITING START...");
+        }
+      }
     }
     if (hasElapsed(lastBaselineMs, 2000)) {
       lastBaselineMs = millis();
@@ -286,20 +318,21 @@ void loop() {
     }
 
     bool clientConnected = wifiActive && (WiFi.softAPgetStationNum() > 0);
-    if (!sim.enabled && !inDoor.stableState && !lcdBacklightOn && !clientConnected && hasElapsed(lastActivityMs, cfg.sleepIdleMs)) {
+    if (!sim.enabled && !cfg.liveTestMode && !inDoor.stableState && !lcdBacklightOn && !clientConnected && hasElapsed(lastActivityMs, cfg.sleepIdleMs)) {
       enterSleepMode();
     }
   }
   else if (sysMode == SYS_DRIVING) {
     updateObdBle();
+    updateProchargerWifiScan();
     updateFuelAndGear();
     renderDrivingLcd();
 
-    // Engine shutoff detected -> play Turn-Off curtain animation & restore Wi-Fi
+    // Engine shutoff detected -> play Turn-Off curtain animation & restore Wi-Fi Portal
     if (battVolts < cfg.engOffVolts) {
       if (engineLowVoltStartMs == 0) engineLowVoltStartMs = millis();
-      if (hasElapsed(engineLowVoltStartMs, 3000)) {
-        LOGF("VOLT", "Engine OFF detected (%.2fV < %.2fV for 3s)", battVolts, cfg.engOffVolts);
+      if (hasElapsed(engineLowVoltStartMs, cfg.engOffDelayMs)) {
+        LOGF("VOLT", "Engine OFF detected (%.2fV < %.2fV for %lums)", battVolts, cfg.engOffVolts, (unsigned long)cfg.engOffDelayMs);
         engineLowVoltStartMs = 0;
         if (!sim.enabled) bleStopAndFree();
         sysMode = SYS_OFF_AWAKE;

@@ -2,6 +2,7 @@
 #include "Storage.h"
 #include "Hardware.h"
 #include "ObdBle.h"
+#include "PowerModes.h"
 #include "SimMode.h"
 
 bool greetActive = false;
@@ -13,10 +14,21 @@ static String   activeGreeting  = "";
 static uint8_t  greetAnimStep   = 0;
 static uint32_t greetAnimLastMs = 0;
 
+// Startup OBD Connection Banner State
+static bool     obdNeedSuccessBanner = true;
+static bool     obdSuccessActive     = false;
+static uint32_t obdSuccessStartMs    = 0;
+static uint8_t  obdDotStep           = 0;
+
+// Live Diagnostic Test Mode Pager State
+static uint8_t  liveTestPage         = 0;
+static uint32_t liveTestPageStartMs  = 0;
+static uint32_t liveTestLastDrawMs   = 0;
+
 // Non-Blocking Wave / Curtain Transition Engine
 enum LcdAnimType : uint8_t {
   ANIM_NONE = 0,
-  ANIM_SPLASH_ON,    // Diagonal wave reveals F350 splash -> sweeps into HUD (or Perf intro)
+  ANIM_SPLASH_ON,    // Diagonal wave reveals F350 splash -> sweeps into OBD connect / HUD
   ANIM_PERF_INTRO,   // Diagonal wave reveals PERFORMANCE MODE -> sweeps into ProCharger HUD
   ANIM_TURN_OFF      // Shows SHUTTING DOWN -> dual wave curtains close to center -> LCD OFF
 };
@@ -30,11 +42,11 @@ static char        animLine0[17] = "                ";
 static char        animLine1[17] = "                ";
 
 // Custom 5x8 Wave Glyphs loaded into HD44780 CGRAM slots 0..4
-static uint8_t WAVE_LEAD[8]   = {0x01, 0x03, 0x07, 0x07, 0x07, 0x07, 0x03, 0x01}; // Right-side thin crest
-static uint8_t WAVE_MID[8]    = {0x0F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x0F}; // Rounded solid crest
-static uint8_t WAVE_TRAIL[8]  = {0x10, 0x18, 0x1C, 0x1C, 0x1C, 0x1C, 0x18, 0x10}; // Left-side trailing edge
-static uint8_t WAVE_BAR_L[8]  = {0x1C, 0x1C, 0x1C, 0x1C, 0x1C, 0x1C, 0x1C, 0x1C}; // Left curtain edge
-static uint8_t WAVE_BAR_R[8]  = {0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07}; // Right curtain edge
+static uint8_t WAVE_LEAD[8]   = {0x01, 0x03, 0x07, 0x07, 0x07, 0x07, 0x03, 0x01};
+static uint8_t WAVE_MID[8]    = {0x0F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x0F};
+static uint8_t WAVE_TRAIL[8]  = {0x10, 0x18, 0x1C, 0x1C, 0x1C, 0x1C, 0x18, 0x10};
+static uint8_t WAVE_BAR_L[8]  = {0x1C, 0x1C, 0x1C, 0x1C, 0x1C, 0x1C, 0x1C, 0x1C};
+static uint8_t WAVE_BAR_R[8]  = {0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07};
 
 static void padLine16(char dst[17], const char* src) {
   memset(dst, ' ', 16);
@@ -60,20 +72,31 @@ bool isLcdAnimActive() {
   return curAnim != ANIM_NONE;
 }
 
-// Draws a diagonal wave reveal (waveFront moves 0..20) uncovering `target` text behind it
+void resetObdConnectBanner() {
+  obdNeedSuccessBanner = true;
+  obdSuccessActive     = false;
+  obdSuccessStartMs    = 0;
+  obdDotStep           = 0;
+}
+
+void resetLiveTestPage() {
+  liveTestPage        = 0;
+  liveTestPageStartMs = millis();
+  liveTestLastDrawMs  = 0;
+}
+
 static void drawWaveRevealRow(uint8_t row, const char target[17], int waveFront) {
   if (!lcdFound) return;
   lcd.setCursor(0, row);
   for (int c = 0; c < LCD_COLS; c++) {
     if (c < waveFront - 2)       lcd.write((uint8_t)target[c]);
-    else if (c == waveFront - 2) lcd.write((uint8_t)2); // Trailing wave edge
-    else if (c == waveFront - 1) lcd.write((uint8_t)1); // Solid wave crest
-    else if (c == waveFront)     lcd.write((uint8_t)0); // Leading wave edge
+    else if (c == waveFront - 2) lcd.write((uint8_t)2);
+    else if (c == waveFront - 1) lcd.write((uint8_t)1);
+    else if (c == waveFront)     lcd.write((uint8_t)0);
     else                         lcd.write(' ');
   }
 }
 
-// Draws a diagonal wave wipe clearing `prevText` to blank ahead of switching HUDs
 static void drawWaveWipeRow(uint8_t row, const char prevText[17], int waveFront) {
   if (!lcdFound) return;
   lcd.setCursor(0, row);
@@ -86,7 +109,6 @@ static void drawWaveWipeRow(uint8_t row, const char prevText[17], int waveFront)
   }
 }
 
-// Draws symmetric left+right curtains closing toward the center (step 0..8)
 static void drawCurtainCloseRow(uint8_t row, const char text[17], int step) {
   if (!lcdFound) return;
   lcd.setCursor(0, row);
@@ -122,7 +144,6 @@ void startPerfModeAnimation() {
   LOGF("LCD", "Starting Performance Mode (VCT) Intro Wave");
 }
 
-
 void startTurnOffAnimation() {
   greetActive = false;
   if (!lcdBacklightOn) {
@@ -141,13 +162,11 @@ void startTurnOffAnimation() {
   LOGF("LCD", "Starting Turn-Off Curtain Animation");
 }
 
-// Advances whichever wave/curtain animation is active. Returns true while active.
 bool updateLcdAnimation() {
   if (curAnim == ANIM_NONE) return false;
 
   if (curAnim == ANIM_SPLASH_ON || curAnim == ANIM_PERF_INTRO) {
     if (animPhase == 0) {
-      // Phase 0: Diagonal Wave Reveal (row 1 trails row 0 by 2 columns)
       if (hasElapsed(animLastMs, 35)) {
         animLastMs = millis();
         drawWaveRevealRow(0, animLine0, animStep);
@@ -159,7 +178,6 @@ bool updateLcdAnimation() {
         }
       }
     } else if (animPhase == 1) {
-      // Phase 1: Hold full text on screen
       uint32_t holdDur = (curAnim == ANIM_PERF_INTRO) ? 1400 : cfg.splashMs;
       if (hasElapsed(animHoldStart, holdDur)) {
         animPhase = 2;
@@ -167,7 +185,6 @@ bool updateLcdAnimation() {
         animLastMs = 0;
       }
     } else if (animPhase == 2) {
-      // Phase 2: Diagonal Wave Wipe into the next screen
       if (hasElapsed(animLastMs, 28)) {
         animLastMs = millis();
         drawWaveWipeRow(0, animLine0, animStep);
@@ -176,9 +193,7 @@ bool updateLcdAnimation() {
         if (animStep > LCD_COLS + 4) {
           LcdAnimType finished = curAnim;
           curAnim = ANIM_NONE;
-          // If Turn-On splash finished and ProCharger/Perf mode is active, chain straight into Perf banner
-          bool usePerf = sim.enabled ? sim.perfMode : cfg.prochargerMode;
-          if (finished == ANIM_SPLASH_ON && usePerf) {
+          if (finished == ANIM_SPLASH_ON && isProchargerActive() && !cfg.liveTestMode) {
             startPerfModeAnimation();
           }
         }
@@ -189,14 +204,12 @@ bool updateLcdAnimation() {
 
   if (curAnim == ANIM_TURN_OFF) {
     if (animPhase == 0) {
-      // Phase 0: Brief goodbye text hold
       if (hasElapsed(animHoldStart, 750)) {
         animPhase = 1;
         animStep = 1;
         animLastMs = 0;
       }
     } else if (animPhase == 1) {
-      // Phase 1: Dual wave curtains closing from both sides into the middle
       if (hasElapsed(animLastMs, 55)) {
         animLastMs = millis();
         drawCurtainCloseRow(0, animLine0, animStep);
@@ -293,9 +306,6 @@ static void drawEconomyHud() {
 }
 
 static void drawProchargerHud() {
-  // Performance (VCT) HUD:
-  // Row 0: "285HP   4800 RPM"
-  // Row 1: "IGN+19° G:3  95%"
   char row0[17], row1[17];
   int hp   = constrain((int)roundf(obd.estHp), 0, 999);
   int rpm  = constrain((int)obd.rpm, 0, 9999);
@@ -307,11 +317,90 @@ static void drawProchargerHud() {
   lcdWriteLine(1, row1);
 }
 
-
-static void drawObdScanHud() {
+static void drawObdConnectingHud() {
+  const char* dots[4] = {"   ", ".  ", ".. ", "..."};
+  obdDotStep = (obdDotStep + 1) & 0x03;
   char row0[17], row1[17];
-  snprintf(row0, sizeof(row0), "OBD: SCANNING...");
-  snprintf(row1, sizeof(row1), "BATT:%4.1fV  G:%c ", battVolts, obd.gear);
+  snprintf(row0, sizeof(row0), "CONNECT OBD%s", dots[obdDotStep]);
+  if (!obd.bleConnected) {
+    snprintf(row1, sizeof(row1), "SCAN %-11.11s", cfg.bleName);
+  } else {
+    snprintf(row1, sizeof(row1), "ELM327 INIT%s  ", dots[obdDotStep]);
+  }
+  lcdWriteLine(0, row0);
+  lcdWriteLine(1, row1);
+}
+
+static void drawObdSuccessHud() {
+  lcdWriteLine(0, " OBD CONNECTION ");
+  lcdWriteLine(1, "  SUCCESSFUL!   ");
+}
+
+// Live Diagnostic Test Mode: cycles 5 telemetry screens every cfg.liveTestIntMs
+void renderLiveTestLcd() {
+  if (!lcdBacklightOn) setLcdBacklight(true);
+
+  uint32_t pageDur = max((uint32_t)800, cfg.liveTestIntMs);
+  if (liveTestPageStartMs == 0) liveTestPageStartMs = millis();
+  if (hasElapsed(liveTestPageStartMs, pageDur)) {
+    liveTestPageStartMs = millis();
+    liveTestPage = (liveTestPage + 1) % 5;
+  }
+
+  if (liveTestLastDrawMs != 0 && !hasElapsed(liveTestLastDrawMs, 250)) return;
+  liveTestLastDrawMs = millis();
+
+  char row0[17], row1[17];
+  switch (liveTestPage) {
+    case 0: { // Page 1/5: OBD Connection & Live Update Rate
+      const char* st = obd.elmInitialized ? "OK  " : (obd.bleConnected ? "INIT" : "NO  ");
+      snprintf(row0, sizeof(row0), "1 OBD:%s %4.1fHz", st, obd.updateHz);
+      if (obdHasSignal()) {
+        snprintf(row1, sizeof(row1), "SIG:YES  %4lums", (unsigned long)min((uint32_t)9999, obd.lastRespIntervalMs));
+      } else {
+        snprintf(row1, sizeof(row1), "SIG:NO   SCAN...");
+      }
+      break;
+    }
+    case 1: { // Page 2/5: ProCharger Wi-Fi Detection Status
+      if (pcWifiFound) {
+        snprintf(row0, sizeof(row0), "2 PC:OK  %4ddBm", pcWifiRssi);
+      } else if (pcScanRunning) {
+        snprintf(row0, sizeof(row0), "2 PC:SCANNING...");
+      } else {
+        snprintf(row0, sizeof(row0), "2 PC:NO  ACT:%c  ", isProchargerActive() ? 'Y' : 'N');
+      }
+      snprintf(row1, sizeof(row1), "WF:%-13.13s", cfg.prochargerSsid);
+      break;
+    }
+    case 2: { // Page 3/5: Drivetrain & Live RPM/Speed Ratio (for dialing in gears!)
+      snprintf(row0, sizeof(row0), "3 G:%c R/S:%5.1f ", obd.gear, obd.rpmPerKmh);
+      snprintf(row1, sizeof(row1), "%4dRPM %3dkm/h ",
+               constrain((int)obd.rpm, 0, 9999),
+               constrain((int)obd.speedKmh, 0, 999));
+      break;
+    }
+    case 3: { // Page 4/5: Battery, LDR & Digital Inputs (Neutral, Park Brake, Door, Blinker)
+      snprintf(row0, sizeof(row0), "4 %4.1fV L:%4d %c", battVolts, cachedLdrRaw, cachedIsDay ? 'D' : 'N');
+      snprintf(row1, sizeof(row1), "N:%d P:%d D:%d B:%d ",
+               inNeutral.stableState ? 1 : 0,
+               inParkBrake.stableState ? 1 : 0,
+               inDoor.stableState ? 1 : 0,
+               inBlinker.stableState ? 1 : 0);
+      break;
+    }
+    default: { // Page 5/5: Performance Telemetry & Relays
+      int hp   = constrain((int)roundf(obd.estHp), 0, 999);
+      int adv  = constrain((int)roundf(obd.timingAdvDeg), -64, 63);
+      int load = constrain((int)roundf(obd.loadPct), 0, 100);
+      int fuel = constrain((int)roundf(obd.fuelPct), 0, 100);
+      snprintf(row0, sizeof(row0), "5 %3dHP %+3d\xDF %2d%%", hp, adv, load);
+      snprintf(row1, sizeof(row1), "R1:%d R2:%d FL:%2d%%",
+               rlyIgnState ? 1 : 0, rlyStartState ? 1 : 0, min(99, fuel));
+      break;
+    }
+  }
+
   lcdWriteLine(0, row0);
   lcdWriteLine(1, row1);
 }
@@ -320,18 +409,42 @@ void renderDrivingLcd() {
   // Let wave splash or performance-mode intro finish before drawing live HUD
   if (updateLcdAnimation()) return;
 
+  // Live Test Mode overrides normal driving HUD so you can monitor OBD/ProCharger/Gears live
+  if (cfg.liveTestMode) {
+    renderLiveTestLcd();
+    return;
+  }
+
   static uint32_t lastDrawMs = 0;
   if (!hasElapsed(lastDrawMs, 250)) return;
   lastDrawMs = millis();
 
-  if (!obd.bleConnected) {
-    drawObdScanHud();
+  // Actively show "CONNECTING OBD..." until BLE connects & ELM327 initializes
+  if (!obd.bleConnected || !obd.elmInitialized) {
+    obdNeedSuccessBanner = true;
+    obdSuccessActive     = false;
+    drawObdConnectingHud();
     return;
   }
 
-  bool useProcharger = sim.enabled ? sim.perfMode : cfg.prochargerMode;
-  if (useProcharger) drawProchargerHud();
-  else               drawEconomyHud();
+  // Once connected, show "OBD CONNECTION SUCCESSFUL!" for cfg.obdConnOkMs, then normal HUD
+  if (obdNeedSuccessBanner) {
+    obdNeedSuccessBanner = false;
+    obdSuccessActive     = true;
+    obdSuccessStartMs    = millis();
+    LOGF("LCD", "OBD connected & initialized — showing success banner");
+  }
+
+  if (obdSuccessActive) {
+    drawObdSuccessHud();
+    if (hasElapsed(obdSuccessStartMs, cfg.obdConnOkMs)) {
+      obdSuccessActive = false;
+    }
+    return;
+  }
+
+  if (isProchargerActive()) drawProchargerHud();
+  else                      drawEconomyHud();
 }
 
 void renderSimScreenOverride() {
@@ -342,20 +455,24 @@ void renderSimScreenOverride() {
     return;
   }
 
+  if (sim.screenOverride == SIM_SCR_LIVE_TEST) {
+    renderLiveTestLcd();
+    return;
+  }
+
   if (sim.screenOverride == SIM_SCR_SPLASH ||
       sim.screenOverride == SIM_SCR_PERF_INTRO ||
       sim.screenOverride == SIM_SCR_TURNOFF) {
     if (updateLcdAnimation()) return;
-    // Once intro animations finish, show the target live HUD automatically
     if (sim.screenOverride == SIM_SCR_TURNOFF) return;
     if (!hasElapsed(lastDrawMs, 250)) return;
     lastDrawMs = millis();
-    if (sim.screenOverride == SIM_SCR_PERF_INTRO || sim.perfMode) drawProchargerHud();
-    else                                                          drawEconomyHud();
+    if (sim.screenOverride == SIM_SCR_PERF_INTRO || isProchargerActive()) drawProchargerHud();
+    else                                                                  drawEconomyHud();
     return;
   }
 
-  if (!hasElapsed(lastDrawMs, 200)) return;
+  if (!hasElapsed(lastDrawMs, 250)) return;
   lastDrawMs = millis();
 
   switch (sim.screenOverride) {
@@ -372,7 +489,11 @@ void renderSimScreenOverride() {
       break;
     case SIM_SCR_OBD_SCAN:
       if (!lcdBacklightOn) setLcdBacklight(true);
-      drawObdScanHud();
+      drawObdConnectingHud();
+      break;
+    case SIM_SCR_OBD_OK:
+      if (!lcdBacklightOn) setLcdBacklight(true);
+      drawObdSuccessHud();
       break;
     default:
       break;

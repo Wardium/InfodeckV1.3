@@ -32,6 +32,7 @@ extern bool     cachedIsDay;
 
 extern DebouncedPin inDoor;
 extern DebouncedPin inNeutral;
+extern DebouncedPin inParkBrake;
 extern DebouncedPin inBlinker;
 extern DebouncedPin inLock;
 
@@ -46,7 +47,9 @@ extern const BeepStep BEEP_FAULT[5];
 void  scanI2CBus();
 void  applyPinPolarities();
 
+void  initRelayPinsSafe();
 void  forcePhysicalRelaysOff();
+void  syncPhysicalRelays();
 void  setRelay(uint8_t pin, bool on, bool &stateVar);
 void  setRedLed(bool on);
 void  setGreenLed(bool on);
@@ -59,7 +62,7 @@ void  updateBuzzer();
 int   readPhotoresistorSafe(bool forceLedOff = false);
 bool  isDaylight();
 float readBatteryVoltage();
-bool  updateDebounced(DebouncedPin &d);
+bool  updateDebounced(DebouncedPin &d, uint16_t overrideDebounceMs = 0);
 
 void  setDfVolume(uint8_t vol);
 void  playDfTrack(uint8_t folder, uint8_t track, int8_t volumeOverride = -1);

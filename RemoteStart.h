@@ -3,9 +3,9 @@
  * ============================================================================
  *  RemoteStart.h — Remote Start & Wi-Fi Keyless State Machine
  * ============================================================================
- *  Enforces neutral safety interlock, manages ignition pre-crank delay,
- *  cranks starter until alternator voltage jump (or maxCrankMs safety cutoff),
- *  handles key-takeover detection, and enforces the 5-min run timeout.
+ *  Enforces Neutral (GPIO 4) AND Parking Brake (GPIO 9) safety interlocks,
+ *  ignition pre-crank delay, starter cranking until alternator jump,
+ *  key-takeover handoff, and run timeout / voltage / speed cutoffs.
  * ============================================================================
  */
 

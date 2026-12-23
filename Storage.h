@@ -3,9 +3,6 @@
  * ============================================================================
  *  Storage.h — Persistent NVS Flash Settings & Boot Diagnostics
  * ============================================================================
- *  Manages `cfg`, boot counter, reset-reason lookup, and saving/loading
- *  rolling fuel economy from ESP32 Non-Volatile Storage (Preferences).
- * ============================================================================
  */
 
 #include <Preferences.h>

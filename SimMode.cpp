@@ -79,8 +79,9 @@ void simQueueLockPulses(uint8_t count) {
 }
 
 void applySimulatedInputs() {
-  inDoor.stableState    = sim.doorOpen;
-  inNeutral.stableState = sim.neutralOn;
+  inDoor.stableState      = sim.doorOpen;
+  inNeutral.stableState   = sim.neutralOn;
+  inParkBrake.stableState = sim.parkBrakeOn;
 
   if (sim.blinkerOn) {
     if (hasElapsed(blinkFlashLastMs, 350)) {
@@ -114,12 +115,14 @@ void simApplyPreset(const String &preset) {
     sim.engineRunning = false;
     sim.keyInIgnition = false;
     sim.obdSignal     = false;
+    sim.pcFound       = false;
     sim.volts         = 12.40f;
     sim.rpm           = 0.0f;
     sim.speedKmh      = 0.0f;
     sim.pedalPct      = 0.0f;
     sim.timingAdvDeg  = 0.0f;
     sim.neutralOn     = true;
+    sim.parkBrakeOn   = true;
     baselineVolts     = 12.40f;
   } else if (preset == "keyon") {
     baselineVolts     = 12.50f;
@@ -131,12 +134,14 @@ void simApplyPreset(const String &preset) {
     sim.speedKmh      = 0.0f;
     sim.pedalPct      = 0.0f;
     sim.timingAdvDeg  = 0.0f;
+    sim.parkBrakeOn   = true;
   } else if (preset == "idle") {
     sim.engineRunning = true;
     sim.keyInIgnition = true;
     sim.obdSignal     = true;
     sim.volts         = 14.20f;
     sim.neutralOn     = true;
+    sim.parkBrakeOn   = true;
     sim.rpm           = 750.0f;
     sim.speedKmh      = 0.0f;
     sim.pedalPct      = 5.0f;
@@ -147,6 +152,7 @@ void simApplyPreset(const String &preset) {
     sim.obdSignal     = true;
     sim.volts         = 14.30f;
     sim.neutralOn     = false;
+    sim.parkBrakeOn   = false;
     sim.rpm           = 1780.0f;
     sim.speedKmh      = 100.0f;
     sim.pedalPct      = 28.0f;
@@ -155,8 +161,10 @@ void simApplyPreset(const String &preset) {
     sim.engineRunning = true;
     sim.keyInIgnition = true;
     sim.obdSignal     = true;
+    sim.pcFound       = true;
     sim.volts         = 14.10f;
     sim.neutralOn     = false;
+    sim.parkBrakeOn   = false;
     sim.rpm           = 4350.0f;
     sim.speedKmh      = 135.0f;
     sim.pedalPct      = 95.0f;

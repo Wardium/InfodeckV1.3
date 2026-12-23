@@ -1,0 +1,3153 @@
+==> TruckInfoDeck.ino <==
+/*
+ * ============================================================================
+ *  TRUCK INFODECK — ESP32-S3-WROOM (v1.4 — Animations, Fade & Smart Remote Start)
+ *  2005 Ford Super Duty (ZF6 Manual, 3.73 Diffs, Optional ProCharger Mode)
+ * ============================================================================
+ */
+
+#include "Config.h"
+#include "Storage.h"
+#include "Hardware.h"
+#include "Display.h"
+#include "ObdBle.h"
+#include "RemoteStart.h"
+#include "PowerModes.h"
+#include "WebPortal.h"
+#include "SimMode.h"
+
+static uint32_t lastInputPollMs      = 0;
+static uint32_t lastVoltPollMs       = 0;
+static uint32_t lastLdrPollMs        = 125;
+static uint32_t lastHeartbeatMs      = 0;
+static uint32_t doorAudioLastMs      = 0;
+static uint32_t blinkAudioLastMs     = 0;
+static uint16_t blinkClickCount      = 0;
+static uint32_t secLedLastMs         = 0;
+static uint32_t engineLowVoltStartMs = 0;
+
+static uint8_t  lockPulseCount   = 0;
+static uint32_t lockFirstPulseMs = 0;
+static bool     prevLockState    = false;
+static bool     prevDoorState    = false;
+static bool     prevBlinkState   = false;
+static bool     prevNeutralState = false;
+
+// Computes blinker volume: clicks 1..5 full volume, next 3 fade smoothly down to quietVol
+static uint8_t computeBlinkerVolume(uint16_t clickNum) {
+  uint8_t loud  = cfg.dfVolume;
+  uint8_t quiet = min(cfg.blinkQuietVol, loud);
+  if (clickNum <= cfg.blinkLoudClicks) return loud;
+
+  uint16_t fadeStep = clickNum - cfg.blinkLoudClicks;
+  uint8_t  fadeSpan = max((uint8_t)1, cfg.blinkFadeClicks);
+  if (fadeStep >= fadeSpan) return quiet;
+
+  int delta = (int)loud - (int)quiet;
+  int vol = (int)loud - (delta * (int)fadeStep + (int)fadeSpan / 2) / (int)fadeSpan;
+  return (uint8_t)constrain(vol, (int)quiet, (int)loud);
+}
+
+void setup() {
+  loadDefaultConfig();
+  pinMode(PIN_RLY_IGN, OUTPUT);
+  pinMode(PIN_RLY_START, OUTPUT);
+  setRelay(PIN_RLY_IGN, false, rlyIgnState);
+  setRelay(PIN_RLY_START, false, rlyStartState);
+
+  bootResetReason = esp_reset_reason();
+
+  Serial.begin(115200);
+  uint32_t serWait = millis();
+  while (!Serial && !hasElapsed(serWait, 2000)) delay(10);
+
+  Serial.println("\n============================================================");
+  Serial.println("   TRUCK INFODECK — ESP32-S3-WROOM BOOT DIAGNOSTICS (v1.4)  ");
+  Serial.println("============================================================");
+  LOGF("BOOT", "Reset Reason : %s (%d)", resetReasonShort(bootResetReason), (int)bootResetReason);
+  LOGF("BOOT", "Chip         : %s rev %d | %d MHz", ESP.getChipModel(), ESP.getChipRevision(), ESP.getCpuFreqMHz());
+  LOGF("BOOT", "Flash / Heap : %u KB flash | %u B free heap", ESP.getFlashChipSize() / 1024, ESP.getFreeHeap());
+
+  loadConfig();
+  setRelay(PIN_RLY_IGN, false, rlyIgnState);
+  setRelay(PIN_RLY_START, false, rlyStartState);
+
+  pinMode(PIN_LED_RED, OUTPUT);
+  pinMode(PIN_LED_GREEN, OUTPUT);
+  pinMode(PIN_BUZZER, OUTPUT);
+  setRedLed(false);
+  setGreenLed(false);
+
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+  applyPinPolarities();
+
+  Wire.begin(PIN_LCD_SDA, PIN_LCD_SCL);
+  scanI2CBus();
+  if (lcdFound) {
+    lcd.init();
+    initLcdAnimations(); // Load custom wave glyphs into LCD CGRAM
+    setLcdBacklight(false);
+    LOGF("LCD", "Initialized 16x2 LCD at 0x%02X (Wave glyphs loaded)", LCD_I2C_ADDR);
+  }
+
+  LOGF("AUDIO", "Initializing DFPlayer Mini (UART1 RX=%d, TX=%d)...", PIN_DF_RX, PIN_DF_TX);
+  Serial1.begin(9600, SERIAL_8N1, PIN_DF_RX, PIN_DF_TX);
+  if (dfPlayer.begin(Serial1, true, false)) {
+    dfReady = true;
+    setDfVolume(cfg.dfVolume);
+    LOGF("AUDIO", "DFPlayer ONLINE (vol=%u)", cfg.dfVolume);
+  } else {
+    LOGF("AUDIO", "DFPlayer NOT detected — continuing boot");
+  }
+
+  baselineVolts = readBatteryVoltage();
+  lastBaselineMs = millis();
+  readPhotoresistorSafe(true);
+  LOGF("SENS", "Initial 12V=%.2fV (raw=%dmV) | LDR=%d (%s)",
+       battVolts, rawVoltMv, cachedLdrRaw, cachedIsDay ? "DAY" : "NIGHT");
+
+  setupWebRoutes();
+  touchActivity();
+  if (battVolts >= cfg.altOnVolts) {
+    enterDrivingMode();
+  } else {
+    startWifiPortal();
+  }
+
+  LOGF("BOOT", "Boot #%lu complete! Playing startup chime.", (unsigned long)bootCount);
+  startBuzzer(BEEP_STARTUP, 7);
+}
+
+void loop() {
+  if (sysMode == SYS_OFF_SLEEP) {
+    runLightSleepCycle();
+    return;
+  }
+
+  // 1. Always Service HTTP Portal & Non-Blocking Buzzer
+  if (wifiActive) server.handleClient();
+  updateBuzzer();
+
+  bool graceActive = inWifiConnectGrace();
+
+  // 2. Staggered Task A: Digital Inputs (FROZEN when Test Mode is enabled)
+  if (hasElapsed(lastInputPollMs, INPUT_POLL_MS)) {
+    lastInputPollMs = millis();
+
+    bool doorOpen, neutralOn, blinkOn, lockOn;
+
+    if (sim.enabled) {
+      applySimulatedInputs();
+      doorOpen  = inDoor.stableState;
+      neutralOn = inNeutral.stableState;
+      blinkOn   = inBlinker.stableState;
+      lockOn    = inLock.stableState;
+    } else {
+      doorOpen  = updateDebounced(inDoor);
+      neutralOn = updateDebounced(inNeutral);
+      blinkOn   = updateDebounced(inBlinker);
+      lockOn    = updateDebounced(inLock);
+
+      if (simJustExited) {
+        simJustExited    = false;
+        prevDoorState    = doorOpen;
+        prevNeutralState = neutralOn;
+        prevBlinkState   = blinkOn;
+        prevLockState    = lockOn;
+        lockPulseCount   = 0;
+        blinkClickCount  = 0;
+      }
+    }
+
+    if (doorOpen != prevDoorState)       LOGF("INPUT", "DOOR (GPIO %d) -> %s", PIN_DOOR, doorOpen ? "OPEN" : "CLOSED");
+    if (neutralOn != prevNeutralState) { LOGF("INPUT", "NEUTRAL (GPIO %d) -> %s", PIN_N_SENSE, neutralOn ? "NEUTRAL" : "IN_GEAR"); prevNeutralState = neutralOn; }
+    if (blinkOn != prevBlinkState)       LOGF("INPUT", "BLINKER (GPIO %d) -> %s", PIN_BLINKER, blinkOn ? "HIGH" : "LOW");
+    if (lockOn != prevLockState)         LOGF("INPUT", "LOCK (GPIO %d) -> %s", PIN_LOCK, lockOn ? "PULSE_HIGH" : "LOW");
+
+    // Lock Pulse Sequence Detector
+    if (lockOn && !prevLockState) {
+      touchActivity();
+      if (lockPulseCount == 0 || hasElapsed(lockFirstPulseMs, cfg.lockWindowMs)) {
+        lockPulseCount = 1;
+        lockFirstPulseMs = millis();
+      } else {
+        lockPulseCount++;
+      }
+      LOGF("LOCK", "Pulse count: %u / %u", lockPulseCount, cfg.lockPulses);
+      if (lockPulseCount >= cfg.lockPulses) {
+        lockPulseCount = 0;
+        triggerRemoteStart(false);
+      }
+    }
+    prevLockState = lockOn;
+
+    // Door Open Chime: repeats cleanly every 1.33s at full configured volume
+    if (doorOpen) {
+      touchActivity();
+      if (!prevDoorState) {
+        playDfTrack(cfg.doorFolder, cfg.doorTrack, cfg.dfVolume);
+        doorAudioLastMs = millis();
+        if (sysMode == SYS_OFF_AWAKE && (!sim.enabled || sim.screenOverride == SIM_SCR_AUTO)) {
+          startGreeting();
+        }
+      } else if (hasElapsed(doorAudioLastMs, cfg.doorTrackMs)) {
+        playDfTrack(cfg.doorFolder, cfg.doorTrack, cfg.dfVolume);
+        doorAudioLastMs = millis();
+      }
+    }
+    prevDoorState = doorOpen;
+
+    // Blinker Audio Trigger: 5 loud clicks -> smooth 3-click fade -> stays quiet
+    if (blinkOn && !prevBlinkState && hasElapsed(blinkAudioLastMs, cfg.blinkTrackMs)) {
+      touchActivity();
+      if (blinkClickCount > 0 && hasElapsed(blinkAudioLastMs, cfg.blinkResetMs)) {
+        blinkClickCount = 0; // Blinker had been turned off -> restart loud
+      }
+      blinkClickCount++;
+      uint8_t vol = computeBlinkerVolume(blinkClickCount);
+      LOGF("BLINK", "Click #%u -> vol=%u", blinkClickCount, vol);
+      playDfTrack(cfg.blinkFolder, cfg.blinkTrack, vol);
+      blinkAudioLastMs = millis();
+    } else if (!blinkOn && blinkClickCount > 0 && hasElapsed(blinkAudioLastMs, cfg.blinkResetMs)) {
+      blinkClickCount = 0;
+    }
+    prevBlinkState = blinkOn;
+  }
+
+  // 3. Staggered Task B: 12V Voltage
+  uint32_t voltPeriod = (sysMode == SYS_REMOTE_START && rsStage == RS_CRANKING) ? VOLT_POLL_CRANK_MS : VOLT_POLL_NORMAL_MS;
+  if ((!graceActive || sysMode == SYS_REMOTE_START || sim.enabled) && hasElapsed(lastVoltPollMs, voltPeriod)) {
+    lastVoltPollMs = millis();
+    readBatteryVoltage();
+  }
+
+  // 4. Staggered Task C: LDR Photoresistor (STRICTLY skips if Red LED is ON or <80ms since OFF)
+  if ((!graceActive || sim.enabled) && hasElapsed(lastLdrPollMs, LDR_POLL_MS)) {
+    lastLdrPollMs = millis();
+    readPhotoresistorSafe(false);
+  }
+
+  // 5. Periodic Serial Diagnostics Heartbeat
+  if (hasElapsed(lastHeartbeatMs, DEBUG_HEARTBEAT_MS)) {
+    lastHeartbeatMs = millis();
+    int sta = wifiActive ? WiFi.softAPgetStationNum() : 0;
+    LOGF("STAT", "B#%lu(%s) | %s%s | WiFi=%d(sta=%d) | %.2fV | LDR=%d | D=%d N=%d B=%d L=%d | OBD=%d | Heap=%u",
+         (unsigned long)bootCount, resetReasonShort(bootResetReason), modeToStr(sysMode),
+         sim.enabled ? "[SIM]" : "",
+         wifiActive, sta, battVolts, cachedLdrRaw,
+         inDoor.stableState, inNeutral.stableState, inBlinker.stableState, inLock.stableState,
+         obdHasSignal(), ESP.getFreeHeap());
+  }
+
+  // 6. Test Mode Manual LCD Screen Override
+  if (sim.enabled && sim.screenOverride != SIM_SCR_AUTO) {
+    updateObdBle();
+    updateFuelAndGear();
+    renderSimScreenOverride();
+    delay(2);
+    return;
+  }
+
+  // 7. Top-Level System State Machine Dispatch
+  if (sysMode == SYS_REMOTE_START) {
+    updateRemoteStart();
+    delay(2);
+    return;
+  }
+
+  if (sysMode == SYS_OFF_AWAKE) {
+    // Finish any Turn-Off curtain animation before running idle/greeting logic
+    if (!updateLcdAnimation()) {
+      updateGreetingAnimation();
+    }
+
+    if ((baselineVolts - battVolts) >= cfg.keyDropVolts && battVolts > 9.5f) {
+      LOGF("VOLT", "Key-ON voltage drop (base=%.2fV -> now=%.2fV)", baselineVolts, battVolts);
+      touchActivity();
+      if (!lcdBacklightOn) setLcdBacklight(true);
+    }
+    if (hasElapsed(lastBaselineMs, 2000)) {
+      lastBaselineMs = millis();
+      baselineVolts = baselineVolts * 0.8f + battVolts * 0.2f;
+    }
+
+    if (battVolts >= cfg.altOnVolts) {
+      enterDrivingMode();
+      return;
+    }
+
+    if (!lcdBacklightOn && !inDoor.stableState && !inBlinker.stableState && !manualTestOverride) {
+      if (hasElapsed(secLedLastMs, cfg.secLedIntMs)) {
+        secLedLastMs = millis();
+        setRedLed(true);
+      } else if (redLedState && hasElapsed(secLedLastMs, cfg.secLedOnMs)) {
+        setRedLed(false);
+      }
+    }
+
+    bool clientConnected = wifiActive && (WiFi.softAPgetStationNum() > 0);
+    if (!sim.enabled && !inDoor.stableState && !lcdBacklightOn && !clientConnected && hasElapsed(lastActivityMs, cfg.sleepIdleMs)) {
+      enterSleepMode();
+    }
+  }
+  else if (sysMode == SYS_DRIVING) {
+    updateObdBle();
+    updateFuelAndGear();
+    renderDrivingLcd();
+
+    // Engine shutoff detected -> play Turn-Off curtain animation & restore Wi-Fi
+    if (battVolts < cfg.engOffVolts) {
+      if (engineLowVoltStartMs == 0) engineLowVoltStartMs = millis();
+      if (hasElapsed(engineLowVoltStartMs, 3000)) {
+        LOGF("VOLT", "Engine OFF detected (%.2fV < %.2fV for 3s)", battVolts, cfg.engOffVolts);
+        engineLowVoltStartMs = 0;
+        if (!sim.enabled) bleStopAndFree();
+        sysMode = SYS_OFF_AWAKE;
+        startTurnOffAnimation();
+        touchActivity();
+        startWifiPortal();
+      }
+    } else {
+      engineLowVoltStartMs = 0;
+    }
+  }
+
+  delay(2);
+}
+==> Config.h <==
+#pragma once
+/*
+ * ============================================================================
+ *  Config.h — Hardware Pinout, Master Defaults, Macros & Core Data Types
+ * ============================================================================
+ */
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include "esp_system.h"
+
+// ============================================================================
+//  1. HARDWARE PINOUT (LOCKED TO SOLDERED PCB)
+// ============================================================================
+#define PIN_12V_SENSE   1    // ADC1_CH0 (Voltage divider: ~16V -> 3.3V)
+#define PIN_AUX_2       2    // Spare I/O (PIN 2)
+#define PIN_LDR         3    // ADC1_CH2 Photoresistor (next to Red LED)
+#define PIN_N_SENSE     4    // Neutral Sense (Grounded = Neutral)
+#define PIN_RLY_IGN     5    // RLY 1 — Ignition & Accessories
+#define PIN_RLY_START   6    // RLY 2 — Starter Crank
+#define PIN_BLINKER     7    // Blinker Sense
+#define PIN_DOOR        8    // Door Switch (Grounded = Door Open)
+#define PIN_AUX_1       9    // Spare I/O (PIN 1)
+#define PIN_AUX_3       10   // Spare I/O (PIN 3)
+#define PIN_BUZZER      12   // Passive Buzzer (PWM tone)
+#define PIN_LED_GREEN   13   // Green LED
+#define PIN_LED_RED     14   // Red LED
+#define PIN_LCD_SDA     15   // I2C LCD SDA
+#define PIN_LCD_SCL     16   // I2C LCD SCL
+#define PIN_DF_TX       17   // ESP32 UART1 TX -> DFPlayer RX (Pin 2)
+#define PIN_DF_RX       18   // ESP32 UART1 RX <- DFPlayer TX (Pin 3)
+#define PIN_LOCK        46   // Lock Pulse Sense (Step-down, rests LOW)
+
+// ============================================================================
+//  2. MASTER CONFIGURATION DEFAULTS
+// ============================================================================
+#define CONFIG_NVS_VERSION        103   // Bumped for VCT Performance HUD (HP + Timing)
+
+#define DEBUG_SERIAL              true
+#define DEBUG_HEARTBEAT_MS        2000
+
+#define INPUT_POLL_MS             20
+#define VOLT_POLL_NORMAL_MS       250
+#define VOLT_POLL_CRANK_MS        25
+#define LDR_POLL_MS               1000
+#define LDR_RED_LED_SETTLE_MS     80
+#define WIFI_CONNECT_GRACE_MS     3000
+
+#define LCD_I2C_ADDR              0x27
+#define LCD_COLS                  16
+#define LCD_ROWS                  2
+
+#define DEFAULT_WIFI_SSID         "TruckInfoDeck"
+#define DEFAULT_WIFI_PASS         "f250superduty"
+#define DEFAULT_WIFI_CHANNEL      6
+#define DEFAULT_WIFI_TX_PWR       WIFI_POWER_8_5dBm
+
+// --- 12V Voltage Divider & Thresholds ---
+#define DEFAULT_VOLT_SCALE        4.85f
+#define DEFAULT_VOLT_OFFSET       0.00f
+#define DEFAULT_ALT_ON_VOLTS      13.50f
+#define DEFAULT_ENG_OFF_VOLTS     13.05f
+#define DEFAULT_KEY_DROP_VOLTS    0.35f
+
+// --- Sensors & Polarity ---
+#define DEFAULT_LDR_THRESHOLD     1800
+#define DEFAULT_LDR_HIGH_BRIGHT   true
+#define DEFAULT_RELAY_ACT_HIGH    true
+#define DEFAULT_DOOR_ACT_LOW      true
+#define DEFAULT_NEUT_ACT_LOW      true
+#define DEFAULT_BLINK_ACT_HIGH    true
+#define DEFAULT_LOCK_ACT_HIGH     true
+#define DEFAULT_DEBOUNCE_MS       40
+
+// --- DFPlayer Audio (1.33s Door Chime + Blinker Volume Fade) ---
+#define DEFAULT_DF_VOLUME         22
+#define DEFAULT_DOOR_FOLDER       1
+#define DEFAULT_DOOR_TRACK        1
+#define DEFAULT_DOOR_DUR_MS       1330
+#define DEFAULT_BLINK_FOLDER      2
+#define DEFAULT_BLINK_TRACK       1
+#define DEFAULT_BLINK_DUR_MS      300
+#define DEFAULT_BLINK_LOUD_CLICKS 5
+#define DEFAULT_BLINK_FADE_CLICKS 3
+#define DEFAULT_BLINK_QUIET_VOL   9
+#define DEFAULT_BLINK_RESET_MS    2500
+
+// --- LCD Greeting, Splash & Timeouts ---
+#define DEFAULT_MSG_MORNING       "Good Morning"
+#define DEFAULT_MSG_EVENING       "Good Evening"
+#define DEFAULT_GREET_ANIM        0
+#define DEFAULT_GREET_HOLD_MS     3000
+#define DEFAULT_LCD_IDLE_MS       120000
+#define DEFAULT_SLEEP_IDLE_MS     300000
+#define DEFAULT_ENABLE_LSLEEP     false
+#define DEFAULT_SEC_LED_INT_MS    2500
+#define DEFAULT_SEC_LED_ON_MS     70
+
+// --- Startup Splash & Performance (VCT) Screen ---
+#define DEFAULT_SPLASH_LINE1      "F350 KING RANCH"
+#define DEFAULT_SPLASH_LINE2      "    LIMITED     "
+#define DEFAULT_SPLASH_MS         2200
+#define DEFAULT_PROCHARGER_ON     false
+#define DEFAULT_HP_MAF_MULT       1.25f // Gas N/A rule: ~1.25 flywheel HP per g/s MAF
+
+// --- Remote Start Parameters & Smart Safety Limits ---
+#define DEFAULT_LOCK_PULSES       3
+#define DEFAULT_LOCK_WINDOW_MS    5000
+#define DEFAULT_IGN_PRECRANK_MS   3000
+#define DEFAULT_MAX_CRANK_MS      5000
+#define DEFAULT_REMOTE_RUN_MS     300000
+#define DEFAULT_RS_BLOCK_VOLTS    14.00f
+#define DEFAULT_RS_LOW_VOLT_CUT   10.00f
+#define DEFAULT_RS_MAX_SPEED_KMH  1.0f
+
+// --- OBD-II BLE ("IOS-Vlink") & Drivetrain ---
+#define DEFAULT_BLE_NAME          "IOS-Vlink"
+#define DEFAULT_OBD_PROTO         "ATSP6"
+#define DEFAULT_TANK_LITERS       143.8f
+#define DEFAULT_ECON_WINDOW_KM    100.0f
+#define DEFAULT_DIFF_RATIO        3.73f
+#define DEFAULT_TIRE_CIRC_M       2.52f
+#define DEFAULT_GEAR_0            5.79f
+#define DEFAULT_GEAR_1            3.30f
+#define DEFAULT_GEAR_2            2.10f
+#define DEFAULT_GEAR_3            1.31f
+#define DEFAULT_GEAR_4            1.00f
+#define DEFAULT_GEAR_5            0.72f
+#define DEFAULT_OPT_RPM_MIN       1450
+#define DEFAULT_OPT_RPM_MAX       2250
+
+// ============================================================================
+//  3. UTILITY MACROS
+// ============================================================================
+#if DEBUG_SERIAL
+  #define LOGF(tag, fmt, ...) Serial.printf("[%8lu][%-6s] " fmt "\n", millis(), tag, ##__VA_ARGS__)
+#else
+  #define LOGF(tag, fmt, ...) ((void)0)
+#endif
+
+#define hasElapsed(startMs, durMs) ((int32_t)(millis() - (uint32_t)(startMs)) >= (int32_t)(durMs))
+
+// ============================================================================
+//  4. SHARED ENUMS & STRUCTS
+// ============================================================================
+enum SystemMode {
+  SYS_OFF_AWAKE,
+  SYS_OFF_SLEEP,
+  SYS_REMOTE_START,
+  SYS_DRIVING
+};
+
+enum RemoteStage {
+  RS_NONE,
+  RS_IGN_WAIT,
+  RS_CRANKING,
+  RS_RUNNING,
+  RS_FAULT_SHOW
+};
+
+enum SimScreenMode : uint8_t {
+  SIM_SCR_AUTO       = 0,  // Follow live state machine
+  SIM_SCR_OFF        = 1,  // Force LCD backlight OFF
+  SIM_SCR_GREETING   = 2,  // Play Day/Night animated greeting
+  SIM_SCR_SPLASH     = 3,  // Play F350 Wave Turn-On splash -> HUD
+  SIM_SCR_PERF_INTRO = 4,  // Play Performance Mode (VCT) wave -> Perf HUD
+  SIM_SCR_TURNOFF    = 5,  // Play Turn-Off curtain-close animation
+  SIM_SCR_ECONOMY    = 6,  // Force standard Economy / Gear / Scale HUD
+  SIM_SCR_PROCHARGER = 7,  // Force Performance HUD (HP / RPM / Timing / Load)
+  SIM_SCR_OBD_SCAN   = 8   // Force "OBD: SCANNING..." fallback screen
+};
+
+struct DeckConfig {
+  char     wifiSsid[32];
+  char     wifiPass[32];
+  float    voltScale;
+  float    voltOffset;
+  float    altOnVolts;
+  float    engOffVolts;
+  float    keyDropVolts;
+  int      ldrThreshold;
+  bool     ldrHighIsBright;
+  bool     relayActiveHigh;
+  bool     doorActiveLow;
+  bool     neutralActiveLow;
+  bool     blinkerActiveHigh;
+  bool     lockActiveHigh;
+  uint16_t debounceMs;
+  uint8_t  dfVolume;
+  uint8_t  doorFolder;
+  uint8_t  doorTrack;
+  uint32_t doorTrackMs;
+  uint8_t  blinkFolder;
+  uint8_t  blinkTrack;
+  uint32_t blinkTrackMs;
+  uint8_t  blinkLoudClicks;
+  uint8_t  blinkFadeClicks;
+  uint8_t  blinkQuietVol;
+  uint32_t blinkResetMs;
+  char     msgMorning[17];
+  char     msgEvening[17];
+  uint8_t  greetAnim;
+  uint32_t greetHoldMs;
+  uint32_t lcdIdleMs;
+  uint32_t sleepIdleMs;
+  bool     enableLightSleep;
+  uint32_t secLedIntMs;
+  uint16_t secLedOnMs;
+  char     splash1[17];
+  char     splash2[17];
+  uint32_t splashMs;
+  bool     prochargerMode;
+  float    hpMafFactor;
+  uint8_t  lockPulses;
+  uint32_t lockWindowMs;
+  uint32_t ignPreCrankMs;
+  uint32_t maxCrankMs;
+  uint32_t remoteRunMs;
+  float    rsBlockVolts;
+  float    rsLowVoltCut;
+  float    rsMaxSpeedKmh;
+  char     bleName[32];
+  char     obdProto[8];
+  float    tankLiters;
+  float    econWindowKm;
+  float    diffRatio;
+  float    tireCircM;
+  float    gearRatios[6];
+  uint16_t optRpmMin;
+  uint16_t optRpmMax;
+};
+
+struct DebouncedPin {
+  uint8_t  pin;
+  bool     activeLow;
+  bool     stableState;
+  bool     lastRaw;
+  uint32_t lastChangeMs;
+};
+
+struct BeepStep {
+  uint16_t freq;
+  uint16_t durMs;
+};
+
+struct ObdData {
+  bool     bleConnected = false;
+  bool     elmInitialized = false;
+  float    rpm = 0.0f;
+  float    speedKmh = 0.0f;
+  float    mafGs = 0.0f;
+  float    fuelPct = 50.0f;
+  float    timingAdvDeg = 14.0f; // Ignition timing advance (deg BTDC, PID 010E)
+  float    estHp = 0.0f;         // Estimated live flywheel HP from MAF
+  float    loadPct = 0.0f;
+  float    instL100 = 0.0f;
+  float    avgL100 = 16.5f;
+  float    kmLeft = 400.0f;
+  char     gear = 'N';
+  uint32_t lastUpdateMs = 0;
+};
+
+struct SimState {
+  bool          enabled         = false;
+  bool          engineRunning   = false;
+  bool          keyInIgnition   = false;
+  bool          autoFireOnCrank = true;
+  float         volts           = 12.4f;
+  bool          neutralOn       = true;
+  bool          doorOpen        = false;
+  bool          blinkerOn       = false;
+  int           ldrRaw          = 2600;
+  bool          obdConnected    = true;
+  bool          obdSignal       = false;
+  float         rpm             = 0.0f;
+  float         speedKmh        = 0.0f;
+  float         pedalPct        = 0.0f;
+  float         fuelPct         = 65.0f;
+  float         timingAdvDeg    = 14.0f; // Simulated ignition timing advance (° BTDC)
+  bool          perfMode        = false;
+  SimScreenMode screenOverride  = SIM_SCR_AUTO;
+};
+==> Display.h <==
+#pragma once
+/*
+ * ============================================================================
+ *  Display.h — 16x2 LCD Wave Animations, Greeting & Driving HUDs
+ * ============================================================================
+ */
+
+#include "Config.h"
+
+extern bool greetActive;
+
+void   initLcdAnimations();
+void   cancelLcdAnimation();
+bool   isLcdAnimActive();
+bool   updateLcdAnimation();
+
+void   startTurnOnAnimation();
+void   startPerfModeAnimation();
+void   startTurnOffAnimation();
+
+void   startGreeting();
+void   updateGreetingAnimation();
+String buildEconomyScale();
+void   renderDrivingLcd();
+void   renderSimScreenOverride();
+==> Hardware.h <==
+#pragma once
+/*
+ * ============================================================================
+ *  Hardware.h — Low-Level PCB Drivers & Sensor I/O
+ * ============================================================================
+ */
+
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <DFRobotDFPlayerMini.h>
+#include "Config.h"
+
+extern LiquidCrystal_I2C   lcd;
+extern DFRobotDFPlayerMini dfPlayer;
+
+extern bool     dfReady;
+extern bool     lcdFound;
+extern bool     lcdBacklightOn;
+extern bool     redLedState;
+extern bool     greenLedState;
+extern bool     rlyIgnState;
+extern bool     rlyStartState;
+extern bool     manualTestOverride;
+extern uint32_t lcdTurnOnMs;
+
+extern float    battVolts;
+extern int      rawVoltMv;
+extern float    baselineVolts;
+extern uint32_t lastBaselineMs;
+extern int      cachedLdrRaw;
+extern bool     cachedIsDay;
+
+extern DebouncedPin inDoor;
+extern DebouncedPin inNeutral;
+extern DebouncedPin inBlinker;
+extern DebouncedPin inLock;
+
+extern const BeepStep BEEP_STARTUP[7];
+extern const BeepStep BEEP_SENSED[3];
+extern const BeepStep BEEP_IGN_ON[3];
+extern const BeepStep BEEP_CRANK[5];
+extern const BeepStep BEEP_STARTED[3];
+extern const BeepStep BEEP_SHUTDOWN[3];
+extern const BeepStep BEEP_FAULT[5];
+
+void  scanI2CBus();
+void  applyPinPolarities();
+
+void  forcePhysicalRelaysOff();
+void  setRelay(uint8_t pin, bool on, bool &stateVar);
+void  setRedLed(bool on);
+void  setGreenLed(bool on);
+void  setLcdBacklight(bool on);
+void  lcdWriteLine(uint8_t row, const String &text);
+
+void  startBuzzer(const BeepStep* seq, uint8_t len);
+void  updateBuzzer();
+
+int   readPhotoresistorSafe(bool forceLedOff = false);
+bool  isDaylight();
+float readBatteryVoltage();
+bool  updateDebounced(DebouncedPin &d);
+
+void  setDfVolume(uint8_t vol);
+void  playDfTrack(uint8_t folder, uint8_t track, int8_t volumeOverride = -1);
+==> ObdBle.h <==
+#pragma once
+/*
+ * ============================================================================
+ *  ObdBle.h — BLE 4.0 ELM327 ("IOS-Vlink") & Drivetrain Telemetry
+ * ============================================================================
+ *  Handles BLE scanning, GATT auto-detection, ELM327 AT initialization,
+ *  OBD-II PID polling, ZF6 manual gear calculation, and rolling fuel economy.
+ *
+ *  HOW TO ADD A NEW OBD-II PID:
+ *   1. Add the field to `struct ObdData` in Config.h (e.g. `float coolantC;`).
+ *   2. Add the hex PID string (e.g. "0105") to the `pids[]` array in `updateObdBle()`.
+ *   3. Add a `case 0x05:` formula inside `parseObdResponse()` in ObdBle.cpp.
+ *   4. Render it in Display.cpp or expose it in WebPortal.cpp.
+ * ============================================================================
+ */
+
+/*
+ * ============================================================================
+ *  ObdBle.h — BLE 4.0 ELM327 ("IOS-Vlink") & Drivetrain Telemetry
+ * ============================================================================
+ */
+
+#include "Config.h"
+
+extern ObdData obd;
+
+void bleInitStack();
+void bleStopAndFree();
+bool obdHasSignal();
+void updateObdBle();
+void updateFuelAndGear();
+==> PowerModes.h <==
+#pragma once
+/*
+ * ============================================================================
+ *  PowerModes.h — System Modes, SoftAP Wi-Fi Lifecycle & Light Sleep
+ * ============================================================================
+ *  Coordinates top-level transitions between:
+ *    SYS_OFF_AWAKE <-> SYS_OFF_SLEEP <-> SYS_DRIVING
+ *  Also handles Wi-Fi SoftAP events and the cross-core client-join grace timer.
+ * ============================================================================
+ */
+
+#include "Config.h"
+
+extern SystemMode        sysMode;
+extern bool              wifiActive;
+extern volatile uint32_t lastActivityMs;
+extern volatile uint32_t wifiGraceUntilMs;
+
+const char* modeToStr(SystemMode m);
+void        touchActivity();
+bool        inWifiConnectGrace();
+
+void        startWifiPortal();
+void        stopWifiPortal();
+void        enterDrivingMode();
+void        enterSleepMode();
+void        wakeFromSleepMode();
+void        runLightSleepCycle();
+==> RemoteStart.h <==
+#pragma once
+/*
+ * ============================================================================
+ *  RemoteStart.h — Remote Start & Wi-Fi Keyless State Machine
+ * ============================================================================
+ *  Enforces neutral safety interlock, manages ignition pre-crank delay,
+ *  cranks starter until alternator voltage jump (or maxCrankMs safety cutoff),
+ *  handles key-takeover detection, and enforces the 5-min run timeout.
+ * ============================================================================
+ */
+
+#include "Config.h"
+
+extern RemoteStage rsStage;
+extern bool        wifiKeylessOverride;
+
+void abortRemoteStart(const char* line1, const char* line2, bool faultTone);
+void triggerRemoteStart(bool keylessWifiMode);
+void updateRemoteStart();
+==> SimMode.h <==
+#pragma once
+/*
+ * ============================================================================
+ *  SimMode.h — Hardware-Safe Test & Vehicle Simulation Controller
+ * ============================================================================
+ *  When `sim.enabled` is true:
+ *   - Physical relays are HARD-LOCKED OFF in Hardware.cpp (zero chance of output)
+ *   - Physical GPIOs & ADCs are frozen and never polled
+ *   - Virtual inputs (door, blinker flasher, lock pulses, neutral, 12V, LDR,
+ *     OBD RPM/speed/pedal/fuel/boost/IAT) drive the REAL InfoDeck state machine,
+ *     LCD, LEDs, buzzer, and DFPlayer audio.
+ * ============================================================================
+ */
+
+#include "Config.h"
+
+extern SimState sim;
+extern bool     simJustExited; // Signals main loop to cleanly resync real edge trackers
+
+void enterTestMode();
+void exitTestMode();
+void applySimulatedInputs();
+void simQueueLockPulses(uint8_t count);
+void simApplyPreset(const String &preset);
+==> Storage.h <==
+#pragma once
+/*
+ * ============================================================================
+ *  Storage.h — Persistent NVS Flash Settings & Boot Diagnostics
+ * ============================================================================
+ *  Manages `cfg`, boot counter, reset-reason lookup, and saving/loading
+ *  rolling fuel economy from ESP32 Non-Volatile Storage (Preferences).
+ * ============================================================================
+ */
+
+#include <Preferences.h>
+#include "Config.h"
+
+extern DeckConfig         cfg;
+extern Preferences        prefs;
+extern uint32_t           bootCount;
+extern esp_reset_reason_t bootResetReason;
+
+void        loadDefaultConfig();
+void        loadConfig();
+void        saveConfig();
+void        saveAvgEconomy(float avgL100);
+const char* resetReasonShort(esp_reset_reason_t r);
+==> WebPortal.h <==
+#pragma once
+/*
+ * ============================================================================
+ *  WebPortal.h — HTTP API & Hardware Test Bench Endpoints
+ * ============================================================================
+ *  HOW TO ADD A NEW TEST BENCH BUTTON:
+ *   1. Add `<button onclick="t('my_cmd')">My Test</button>` in WebUI.h.
+ *   2. Add `else if (cmd == "my_cmd") { ... }` in `/api/test` inside WebPortal.cpp.
+ * ============================================================================
+ */
+
+#include <WebServer.h>
+
+extern WebServer server;
+
+void setupWebRoutes();
+==> WebUI.h <==
+#pragma once
+/*
+ * ============================================================================
+ *  WebUI.h — Embedded HTML / CSS / JS Control Dashboard + Vehicle Simulator
+ * ============================================================================
+ */
+
+#include <Arduino.h>
+
+static const char WEB_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Truck InfoDeck</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#111418;color:#e6edf3;margin:0;padding:12px}
+h1{font-size:1.3rem;margin:0 0 10px;color:#58a6ff}
+h2{font-size:1rem;margin:0 0 8px;color:#8b949e;border-bottom:1px solid #30363d;padding-bottom:4px}
+.card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px;margin-bottom:12px}
+.sim-card{border:2px solid #d29922;background:#1a1710}
+.banner{background:#d29922;color:#000;font-weight:700;padding:8px 10px;border-radius:6px;margin-bottom:10px;font-size:.85rem}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:8px}
+.stat{background:#0d1117;padding:8px;border-radius:6px;border:1px solid #21262d}
+.stat small{color:#8b949e;display:block;font-size:.73rem}
+.stat b{font-size:1rem;color:#f0f6fc}
+label{display:block;font-size:.8rem;color:#8b949e;margin-top:6px}
+input,select{width:100%;box-sizing:border-box;background:#0d1117;color:#fff;border:1px solid #30363d;border-radius:5px;padding:6px;margin-top:2px}
+input[type=range]{padding:0;accent-color:#d29922}
+button{background:#238636;color:#fff;border:none;border-radius:6px;padding:8px 10px;font-weight:600;cursor:pointer;margin:3px 2px}
+button.warn{background:#d29922;color:#000}
+button.danger{background:#da3633}
+button.sec{background:#30363d}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.sw-bar{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.switch{position:relative;display:inline-block;width:54px;height:28px;flex-shrink:0}
+.switch input{opacity:0;width:0;height:0}
+.slider{position:absolute;cursor:pointer;inset:0;background:#30363d;border-radius:28px;transition:.2s}
+.slider:before{position:absolute;content:"";height:22px;width:22px;left:3px;bottom:3px;background:#fff;border-radius:50%;transition:.2s}
+input:checked+.slider{background:#d29922}
+input:checked+.slider:before{transform:translateX(26px)}
+.chk-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:6px;margin:8px 0}
+.chk{display:flex;align-items:center;gap:6px;background:#0d1117;padding:7px 9px;border-radius:6px;border:1px solid #30363d;font-size:.83rem;color:#e6edf3;margin:0;cursor:pointer}
+.chk input{width:18px;height:18px;margin:0;accent-color:#d29922}
+.sl-head{display:flex;justify-content:space-between;font-size:.8rem;color:#c9d1d9;margin-top:6px}
+.sl-head b{color:#f0c674}
+.hidden{display:none}
+</style></head><body>
+<h1>Truck InfoDeck Control</h1>
+
+<div class="card">
+  <div class="sw-bar">
+    <div>
+      <strong style="font-size:1rem;color:#f0c674">Test / Simulation Mode</strong>
+      <div style="font-size:.78rem;color:#8b949e">Freezes real inputs &amp; hardware-locks relays OFF</div>
+    </div>
+    <label class="switch"><input type="checkbox" id="simToggle" onchange="toggleSim(this.checked)"><span class="slider"></span></label>
+  </div>
+</div>
+
+<div id="simPanel" class="card sim-card hidden">
+  <div class="banner">TEST MODE ACTIVE — REAL INPUTS FROZEN — PHYSICAL RELAYS LOCKED OFF</div>
+  <h2 style="color:#f0c674">Vehicle &amp; Sensor Simulator</h2>
+
+  <div style="margin-bottom:8px">
+    <button class="sec" onclick="simPreset('off')">Truck OFF (12.4V)</button>
+    <button class="sec" onclick="simPreset('keyon')">Key-ON Drop (11.8V)</button>
+    <button class="sec" onclick="simPreset('idle')">Idle (750 RPM)</button>
+    <button class="sec" onclick="simPreset('cruise')">Cruise (100 km/h)</button>
+    <button class="warn" onclick="simPreset('wot')">WOT VCT Pull</button>
+    <button onclick="simAct('lock1')">Sim 1x Lock Pulse</button>
+    <button class="warn" onclick="simAct('lock3')">Sim 3x Lock (Remote Start)</button>
+  </div>
+
+  <div class="chk-grid">
+    <label class="chk"><input type="checkbox" id="s_running" onchange="sendSimNow()"> Engine Running</label>
+    <label class="chk"><input type="checkbox" id="s_key" onchange="sendSimNow()"> Key In Ignition</label>
+    <label class="chk"><input type="checkbox" id="s_neutral" onchange="sendSimNow()"> Neutral Enabled</label>
+    <label class="chk"><input type="checkbox" id="s_door" onchange="sendSimNow()"> Door Open (1.33s Chime)</label>
+    <label class="chk"><input type="checkbox" id="s_blink" onchange="sendSimNow()"> Blinker (5 Loud + Fade)</label>
+    <label class="chk"><input type="checkbox" id="s_perf" onchange="sendSimNow()"> Performance Mode (VCT)</label>
+    <label class="chk"><input type="checkbox" id="s_obd" onchange="sendSimNow()"> OBD-II Connected</label>
+    <label class="chk"><input type="checkbox" id="s_obdsig" onchange="sendSimNow()"> OBD ECU Signal Active</label>
+    <label class="chk"><input type="checkbox" id="s_autofire" onchange="sendSimNow()"> Auto-Fire on Crank</label>
+  </div>
+
+  <label style="color:#f0c674">LCD Screen / Animation Override</label>
+  <select id="s_screen" onchange="sendSimNow()">
+    <option value="0">Auto (Follow Live State Machine)</option>
+    <option value="1">Force LCD Off</option>
+    <option value="2">Play Animated Greeting (Day/Night)</option>
+    <option value="3">Play Turn-On Wave Splash (F350 -> HUD)</option>
+    <option value="4">Play Performance (VCT) Wave -> Perf HUD</option>
+    <option value="5">Play Turn-Off Curtain Animation</option>
+    <option value="6">Force Economy / Gear / Scale HUD</option>
+    <option value="7">Force Performance HUD (HP / Timing / Load)</option>
+    <option value="8">Force OBD Scanning Screen</option>
+  </select>
+
+  <div class="row">
+    <div>
+      <div class="sl-head"><span>Battery Voltage (dip &lt;10V to test kill)</span><b id="v_volts">12.40 V</b></div>
+      <input type="range" id="s_volts" min="8.0" max="15.5" step="0.05" oninput="updSl()" onchange="sendSimNow()">
+    </div>
+    <div>
+      <div class="sl-head"><span>Light Level (LDR)</span><b id="v_ldr">2600</b></div>
+      <input type="range" id="s_ldr" min="0" max="4095" step="25" oninput="updSl()" onchange="sendSimNow()">
+    </div>
+    <div>
+      <div class="sl-head"><span>Engine RPM</span><b id="v_rpm">0 RPM</b></div>
+      <input type="range" id="s_rpm" min="0" max="6000" step="25" oninput="updSl()" onchange="sendSimNow()">
+    </div>
+    <div>
+      <div class="sl-head"><span>Vehicle Speed</span><b id="v_speed">0 km/h</b></div>
+      <input type="range" id="s_speed" min="0" max="180" step="1" oninput="updSl()" onchange="sendSimNow()">
+    </div>
+    <div>
+      <div class="sl-head"><span>Pedal / Throttle % (Drives Est. HP)</span><b id="v_pedal">0 %</b></div>
+      <input type="range" id="s_pedal" min="0" max="100" step="1" oninput="updSl()" onchange="sendSimNow()">
+    </div>
+    <div>
+      <div class="sl-head"><span>Fuel Tank Level</span><b id="v_fuel">65 %</b></div>
+      <input type="range" id="s_fuel" min="0" max="100" step="1" oninput="updSl()" onchange="sendSimNow()">
+    </div>
+    <div>
+      <div class="sl-head"><span>Ignition Timing Advance</span><b id="v_adv">+14 deg</b></div>
+      <input type="range" id="s_adv" min="-10" max="45" step="1" oninput="updSl()" onchange="sendSimNow()">
+    </div>
+  </div>
+</div>
+
+<div class="card"><h2>Live Telemetry &amp; Sensors</h2>
+<div class="grid" id="stats">Loading...</div></div>
+
+<div class="card"><h2>Remote Start &amp; Hardware Test Bench</h2>
+<button onclick="t('remote_start')">Remote Start (5m)</button>
+<button class="warn" onclick="t('wifi_override_start')">Keyless Wi-Fi Start (No Timeout)</button>
+<button class="danger" onclick="t('remote_stop')">KILL ENGINE / STOP</button>
+<hr style="border-color:#30363d">
+<button class="sec" onclick="t('rly1')">Toggle RLY1 (IGN)</button>
+<button class="warn" onclick="t('rly2_pulse')">Pulse RLY2 (START 0.4s)</button>
+<button class="sec" onclick="t('red_led')">Toggle Red LED</button>
+<button class="sec" onclick="t('green_led')">Toggle Green LED</button>
+<button class="sec" onclick="t('buzzer')">Test Buzzer Chime</button>
+<button class="sec" onclick="t('df_door')">Play Door Audio</button>
+<button class="sec" onclick="t('df_blink')">Play Blinker Audio</button>
+<button class="sec" onclick="t('df_stop')">Stop Audio</button>
+<button class="sec" onclick="t('lcd_test')">Test LCD</button>
+<button class="sec" onclick="t('lcd_bl')">Toggle LCD Light</button>
+<button class="sec" onclick="t('aux1')">Toggle PIN 1 (GPIO9)</button>
+<button class="sec" onclick="t('aux2')">Toggle PIN 2 (GPIO2)</button>
+<button class="sec" onclick="t('aux3')">Toggle PIN 3 (GPIO10)</button>
+</div>
+
+<form id="cfgForm" onsubmit="saveCfg(event)">
+<div class="card"><h2>12V Voltage &amp; Sensor Calibration</h2><div class="row">
+<div><label>12V Scale Multiplier</label><input step="0.01" type="number" name="voltScale"></div>
+<div><label>12V Offset (V)</label><input step="0.01" type="number" name="voltOffset"></div>
+<div><label>Alternator ON Volts</label><input step="0.05" type="number" name="altOnVolts"></div>
+<div><label>Engine OFF Volts</label><input step="0.05" type="number" name="engOffVolts"></div>
+<div><label>Key-On Drop Sensitivity (V)</label><input step="0.05" type="number" name="keyDropVolts"></div>
+<div><label>LDR Day/Night Cutoff (0-4095)</label><input type="number" name="ldrThreshold"></div>
+<div><label>Debounce (ms)</label><input type="number" name="debounceMs"></div>
+<div><label>Relay Active High (1/0)</label><input type="number" name="relayActiveHigh"></div>
+</div></div>
+
+<div class="card"><h2>Display, Performance (VCT) &amp; Audio</h2><div class="row">
+<div><label>Splash Line 1 (16ch)</label><input maxlength="16" name="splash1"></div>
+<div><label>Splash Line 2 (16ch)</label><input maxlength="16" name="splash2"></div>
+<div><label>Performance Mode HUD (1=ON, 0=OFF)</label><input type="number" name="prochargerMode"></div>
+<div><label>Greet Animation (0=Type,1=Slide,2=Inst)</label><input type="number" name="greetAnim"></div>
+<div><label>Morning Text</label><input maxlength="16" name="msgMorning"></div>
+<div><label>Evening Text</label><input maxlength="16" name="msgEvening"></div>
+<div><label>DF Full Volume (0-30)</label><input type="number" name="dfVolume"></div>
+<div><label>Blinker Quiet Volume (0-30)</label><input type="number" name="blinkQuietVol"></div>
+<div><label>Blinker Loud Clicks</label><input type="number" name="blinkLoudClicks"></div>
+<div><label>Blinker Fade Clicks</label><input type="number" name="blinkFadeClicks"></div>
+<div><label>Door Folder / Track / Repeat(ms)</label><input name="doorAudio" placeholder="1,1,1330"></div>
+<div><label>Blinker Folder / Track / Lockout(ms)</label><input name="blinkAudio" placeholder="2,1,300"></div>
+<div><label>LCD Idle Timeout (ms)</label><input type="number" name="lcdIdleMs"></div>
+</div></div>
+
+<div class="card"><h2>Remote Start, OBD-II &amp; ZF6 Drivetrain</h2><div class="row">
+<div><label>Lock Pulses Required</label><input type="number" name="lockPulses"></div>
+<div><label>Lock Window (ms)</label><input type="number" name="lockWindowMs"></div>
+<div><label>Ign Pre-Crank Delay (ms)</label><input type="number" name="ignPreCrankMs"></div>
+<div><label>Max Crank Safety (ms)</label><input type="number" name="maxCrankMs"></div>
+<div><label>Remote Run Timeout (ms)</label><input type="number" name="remoteRunMs"></div>
+<div><label>RS Block If Volts &gt;= (V)</label><input step="0.1" type="number" name="rsBlockVolts"></div>
+<div><label>RS Auto-Kill If Volts &lt; (V)</label><input step="0.1" type="number" name="rsLowVoltCut"></div>
+<div><label>RS Speed Kill Threshold (km/h)</label><input step="0.5" type="number" name="rsMaxSpeedKmh"></div>
+<div><label>Sleep Timeout (ms)</label><input type="number" name="sleepIdleMs"></div>
+<div><label>BLE Device Name</label><input name="bleName"></div>
+<div><label>OBD Protocol Cmd</label><input name="obdProto"></div>
+<div><label>Fuel Tank (Liters)</label><input step="0.1" type="number" name="tankLiters"></div>
+<div><label>Economy Window (km)</label><input step="1" type="number" name="econWindowKm"></div>
+<div><label>Diff Ratio</label><input step="0.01" type="number" name="diffRatio"></div>
+<div><label>Tire Circumference (m)</label><input step="0.01" type="number" name="tireCircM"></div>
+<div><label>Opt RPM Min</label><input type="number" name="optRpmMin"></div>
+<div><label>Opt RPM Max</label><input type="number" name="optRpmMax"></div>
+<div><label>Enable Light Sleep (1/0)</label><input type="number" name="enableLightSleep"></div>
+</div></div>
+
+<div class="card"><h2>Wi-Fi AP Credentials</h2><div class="row">
+<div><label>SSID</label><input name="wifiSsid"></div>
+<div><label>Password (min 8 chars)</label><input name="wifiPass"></div>
+</div>
+<br><button type="submit">Save All Settings</button>
+<button type="button" class="danger" onclick="if(confirm('Reset defaults?'))t('factory_reset')">Factory Reset</button>
+</div></form>
+
+<script>
+let busy=false, simTimer=null;
+const $=id=>document.getElementById(id);
+
+function updLabels(){
+  $('v_volts').textContent=parseFloat($('s_volts').value).toFixed(2)+' V';
+  $('v_ldr').textContent=$('s_ldr').value;
+  $('v_rpm').textContent=$('s_rpm').value+' RPM';
+  $('v_speed').textContent=$('s_speed').value+' km/h';
+  $('v_pedal').textContent=$('s_pedal').value+' %';
+  $('v_fuel').textContent=$('s_fuel').value+' %';
+  let a=parseInt($('s_adv').value,10);
+  $('v_adv').textContent=(a>=0?'+':'')+a+' deg';
+}
+function updSl(){
+  updLabels();
+  clearTimeout(simTimer);
+  simTimer=setTimeout(sendSimNow, 120);
+}
+function applySimUI(s){
+  $('simToggle').checked=!!s.enabled;
+  $('simPanel').classList.toggle('hidden', !s.enabled);
+  $('s_running').checked=!!s.engineRunning;
+  $('s_key').checked=!!s.keyInIgnition;
+  $('s_neutral').checked=!!s.neutralOn;
+  $('s_door').checked=!!s.doorOpen;
+  $('s_blink').checked=!!s.blinkerOn;
+  $('s_perf').checked=!!s.perfMode;
+  $('s_obd').checked=!!s.obdConnected;
+  $('s_obdsig').checked=!!s.obdSignal;
+  $('s_autofire').checked=!!s.autoFireOnCrank;
+  $('s_screen').value=s.screenOverride;
+  $('s_volts').value=s.volts;
+  $('s_ldr').value=s.ldrRaw;
+  $('s_rpm').value=s.rpm;
+  $('s_speed').value=s.speedKmh;
+  $('s_pedal').value=s.pedalPct;
+  $('s_fuel').value=s.fuelPct;
+  $('s_adv').value=s.timingAdvDeg;
+  updLabels();
+}
+async function loadSim(){
+  try{ let r=await fetch('/api/sim'); applySimUI(await r.json()); }catch(e){}
+}
+async function toggleSim(on){
+  let fd=new URLSearchParams({enabled:on?1:0});
+  let r=await fetch('/api/sim',{method:'POST',body:fd});
+  applySimUI(await r.json());
+  poll();
+}
+async function sendSimNow(){
+  if(!$('simToggle').checked) return;
+  let fd=new URLSearchParams({
+    enabled:1,
+    engineRunning:$('s_running').checked?1:0,
+    keyInIgnition:$('s_key').checked?1:0,
+    neutralOn:$('s_neutral').checked?1:0,
+    doorOpen:$('s_door').checked?1:0,
+    blinkerOn:$('s_blink').checked?1:0,
+    perfMode:$('s_perf').checked?1:0,
+    obdConnected:$('s_obd').checked?1:0,
+    obdSignal:$('s_obdsig').checked?1:0,
+    autoFireOnCrank:$('s_autofire').checked?1:0,
+    screenOverride:$('s_screen').value,
+    volts:$('s_volts').value,
+    ldrRaw:$('s_ldr').value,
+    rpm:$('s_rpm').value,
+    speedKmh:$('s_speed').value,
+    pedalPct:$('s_pedal').value,
+    fuelPct:$('s_fuel').value,
+    timingAdvDeg:$('s_adv').value
+  });
+  try{ await fetch('/api/sim',{method:'POST',body:fd}); }catch(e){}
+}
+async function simPreset(p){
+  let fd=new URLSearchParams({preset:p});
+  let r=await fetch('/api/sim',{method:'POST',body:fd});
+  applySimUI(await r.json());
+  poll();
+}
+async function simAct(a){
+  let fd=new URLSearchParams({action:a});
+  await fetch('/api/sim',{method:'POST',body:fd});
+  poll();
+}
+async function poll(){
+  if(busy) return; busy=true;
+  try{
+    let r=await fetch('/api/status'); let d=await r.json();
+    let rlyTag=d.sim?' [LOCKED OFF]':'';
+    $('stats').innerHTML=`
+      <div class="stat"><small>Mode (Boot #${d.boot})</small><b>${d.mode}${d.sim?' (SIM)':''}</b></div>
+      <div class="stat"><small>Battery (Raw ${d.rawMv}mV)</small><b>${d.volts.toFixed(2)} V</b></div>
+      <div class="stat"><small>LDR Light</small><b>${d.ldr} (${d.day?'DAY':'NIGHT'})</b></div>
+      <div class="stat"><small>Neutral / Door</small><b>${d.neutral?'NEUTRAL':'IN GEAR'} / ${d.door?'OPEN':'CLOSED'}</b></div>
+      <div class="stat"><small>Blinker / OBD Sig</small><b>${d.blink?'ON':'OFF'} / ${d.obdSig?'YES':'NO'}</b></div>
+      <div class="stat"><small>RLY1 IGN / RLY2 ST${rlyTag}</small><b>${d.rly1?'ON':'OFF'} / ${d.rly2?'ON':'OFF'}</b></div>
+      <div class="stat"><small>Gear / RPM / Speed</small><b>G:${d.gear} | ${d.rpm.toFixed(0)} | ${d.speed.toFixed(0)}km/h</b></div>
+      <div class="stat"><small>Econ / Left / Heap</small><b>${d.avgL100.toFixed(1)}L | ${d.kmLeft.toFixed(0)}km | ${d.heap}B</b></div>`;
+  }catch(e){}
+  busy=false;
+}
+async function loadCfg(){
+  try{
+    let r=await fetch('/api/config'); let c=await r.json();
+    let f=$('cfgForm');
+    for(let k in c){ if(f.elements[k]) f.elements[k].value=c[k]; }
+  }catch(e){}
+}
+async function saveCfg(e){
+  e.preventDefault();
+  let fd=new URLSearchParams(new FormData(e.target));
+  let r=await fetch('/api/config',{method:'POST',body:fd});
+  alert(await r.text());
+}
+async function t(cmd){
+  let r=await fetch('/api/test?cmd='+cmd,{method:'POST'});
+  console.log(await r.text());
+  poll();
+}
+loadCfg(); loadSim(); poll(); setInterval(poll,1500);
+</script></body></html>
+)rawliteral";
+
+==> Display.cpp <==
+#include "Display.h"
+#include "Storage.h"
+#include "Hardware.h"
+#include "ObdBle.h"
+#include "SimMode.h"
+
+bool greetActive = false;
+
+// Greeting Animation State
+static uint32_t greetStartMs    = 0;
+static bool     greetBlanked    = false;
+static String   activeGreeting  = "";
+static uint8_t  greetAnimStep   = 0;
+static uint32_t greetAnimLastMs = 0;
+
+// Non-Blocking Wave / Curtain Transition Engine
+enum LcdAnimType : uint8_t {
+  ANIM_NONE = 0,
+  ANIM_SPLASH_ON,    // Diagonal wave reveals F350 splash -> sweeps into HUD (or Perf intro)
+  ANIM_PERF_INTRO,   // Diagonal wave reveals PERFORMANCE MODE -> sweeps into ProCharger HUD
+  ANIM_TURN_OFF      // Shows SHUTTING DOWN -> dual wave curtains close to center -> LCD OFF
+};
+
+static LcdAnimType curAnim       = ANIM_NONE;
+static uint8_t     animPhase     = 0;
+static int         animStep      = 0;
+static uint32_t    animLastMs    = 0;
+static uint32_t    animHoldStart = 0;
+static char        animLine0[17] = "                ";
+static char        animLine1[17] = "                ";
+
+// Custom 5x8 Wave Glyphs loaded into HD44780 CGRAM slots 0..4
+static uint8_t WAVE_LEAD[8]   = {0x01, 0x03, 0x07, 0x07, 0x07, 0x07, 0x03, 0x01}; // Right-side thin crest
+static uint8_t WAVE_MID[8]    = {0x0F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x0F}; // Rounded solid crest
+static uint8_t WAVE_TRAIL[8]  = {0x10, 0x18, 0x1C, 0x1C, 0x1C, 0x1C, 0x18, 0x10}; // Left-side trailing edge
+static uint8_t WAVE_BAR_L[8]  = {0x1C, 0x1C, 0x1C, 0x1C, 0x1C, 0x1C, 0x1C, 0x1C}; // Left curtain edge
+static uint8_t WAVE_BAR_R[8]  = {0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07}; // Right curtain edge
+
+static void padLine16(char dst[17], const char* src) {
+  memset(dst, ' ', 16);
+  dst[16] = '\0';
+  size_t len = min((size_t)16, strlen(src));
+  memcpy(dst, src, len);
+}
+
+void initLcdAnimations() {
+  if (!lcdFound) return;
+  lcd.createChar(0, WAVE_LEAD);
+  lcd.createChar(1, WAVE_MID);
+  lcd.createChar(2, WAVE_TRAIL);
+  lcd.createChar(3, WAVE_BAR_L);
+  lcd.createChar(4, WAVE_BAR_R);
+}
+
+void cancelLcdAnimation() {
+  curAnim = ANIM_NONE;
+}
+
+bool isLcdAnimActive() {
+  return curAnim != ANIM_NONE;
+}
+
+// Draws a diagonal wave reveal (waveFront moves 0..20) uncovering `target` text behind it
+static void drawWaveRevealRow(uint8_t row, const char target[17], int waveFront) {
+  if (!lcdFound) return;
+  lcd.setCursor(0, row);
+  for (int c = 0; c < LCD_COLS; c++) {
+    if (c < waveFront - 2)       lcd.write((uint8_t)target[c]);
+    else if (c == waveFront - 2) lcd.write((uint8_t)2); // Trailing wave edge
+    else if (c == waveFront - 1) lcd.write((uint8_t)1); // Solid wave crest
+    else if (c == waveFront)     lcd.write((uint8_t)0); // Leading wave edge
+    else                         lcd.write(' ');
+  }
+}
+
+// Draws a diagonal wave wipe clearing `prevText` to blank ahead of switching HUDs
+static void drawWaveWipeRow(uint8_t row, const char prevText[17], int waveFront) {
+  if (!lcdFound) return;
+  lcd.setCursor(0, row);
+  for (int c = 0; c < LCD_COLS; c++) {
+    if (c < waveFront - 2)       lcd.write(' ');
+    else if (c == waveFront - 2) lcd.write((uint8_t)2);
+    else if (c == waveFront - 1) lcd.write((uint8_t)1);
+    else if (c == waveFront)     lcd.write((uint8_t)0);
+    else                         lcd.write((uint8_t)prevText[c]);
+  }
+}
+
+// Draws symmetric left+right curtains closing toward the center (step 0..8)
+static void drawCurtainCloseRow(uint8_t row, const char text[17], int step) {
+  if (!lcdFound) return;
+  lcd.setCursor(0, row);
+  for (int c = 0; c < LCD_COLS; c++) {
+    if (c < step - 1 || c > (LCD_COLS - step))  lcd.write(' ');
+    else if (c == step - 1)                     lcd.write((uint8_t)4);
+    else if (c == (LCD_COLS - step))            lcd.write((uint8_t)3);
+    else                                        lcd.write((uint8_t)text[c]);
+  }
+}
+
+void startTurnOnAnimation() {
+  greetActive = false;
+  setLcdBacklight(true);
+  padLine16(animLine0, cfg.splash1);
+  padLine16(animLine1, cfg.splash2);
+  curAnim    = ANIM_SPLASH_ON;
+  animPhase  = 0;
+  animStep   = 0;
+  animLastMs = 0;
+  LOGF("LCD", "Starting Wave Turn-On Splash");
+}
+
+void startPerfModeAnimation() {
+  greetActive = false;
+  setLcdBacklight(true);
+  padLine16(animLine0, "PERFORMANCE MODE");
+  padLine16(animLine1, "  VCT ENABLED!  ");
+  curAnim    = ANIM_PERF_INTRO;
+  animPhase  = 0;
+  animStep   = 0;
+  animLastMs = 0;
+  LOGF("LCD", "Starting Performance Mode (VCT) Intro Wave");
+}
+
+
+void startTurnOffAnimation() {
+  greetActive = false;
+  if (!lcdBacklightOn) {
+    curAnim = ANIM_NONE;
+    return;
+  }
+  padLine16(animLine0, "  SEE YA LATER  ");
+  padLine16(animLine1, " SHUTTING DOWN  ");
+  curAnim       = ANIM_TURN_OFF;
+  animPhase     = 0;
+  animStep      = 0;
+  animHoldStart = millis();
+  animLastMs    = 0;
+  lcdWriteLine(0, animLine0);
+  lcdWriteLine(1, animLine1);
+  LOGF("LCD", "Starting Turn-Off Curtain Animation");
+}
+
+// Advances whichever wave/curtain animation is active. Returns true while active.
+bool updateLcdAnimation() {
+  if (curAnim == ANIM_NONE) return false;
+
+  if (curAnim == ANIM_SPLASH_ON || curAnim == ANIM_PERF_INTRO) {
+    if (animPhase == 0) {
+      // Phase 0: Diagonal Wave Reveal (row 1 trails row 0 by 2 columns)
+      if (hasElapsed(animLastMs, 35)) {
+        animLastMs = millis();
+        drawWaveRevealRow(0, animLine0, animStep);
+        drawWaveRevealRow(1, animLine1, animStep - 2);
+        animStep++;
+        if (animStep > LCD_COLS + 4) {
+          animPhase = 1;
+          animHoldStart = millis();
+        }
+      }
+    } else if (animPhase == 1) {
+      // Phase 1: Hold full text on screen
+      uint32_t holdDur = (curAnim == ANIM_PERF_INTRO) ? 1400 : cfg.splashMs;
+      if (hasElapsed(animHoldStart, holdDur)) {
+        animPhase = 2;
+        animStep = 0;
+        animLastMs = 0;
+      }
+    } else if (animPhase == 2) {
+      // Phase 2: Diagonal Wave Wipe into the next screen
+      if (hasElapsed(animLastMs, 28)) {
+        animLastMs = millis();
+        drawWaveWipeRow(0, animLine0, animStep);
+        drawWaveWipeRow(1, animLine1, animStep - 2);
+        animStep++;
+        if (animStep > LCD_COLS + 4) {
+          LcdAnimType finished = curAnim;
+          curAnim = ANIM_NONE;
+          // If Turn-On splash finished and ProCharger/Perf mode is active, chain straight into Perf banner
+          bool usePerf = sim.enabled ? sim.perfMode : cfg.prochargerMode;
+          if (finished == ANIM_SPLASH_ON && usePerf) {
+            startPerfModeAnimation();
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  if (curAnim == ANIM_TURN_OFF) {
+    if (animPhase == 0) {
+      // Phase 0: Brief goodbye text hold
+      if (hasElapsed(animHoldStart, 750)) {
+        animPhase = 1;
+        animStep = 1;
+        animLastMs = 0;
+      }
+    } else if (animPhase == 1) {
+      // Phase 1: Dual wave curtains closing from both sides into the middle
+      if (hasElapsed(animLastMs, 55)) {
+        animLastMs = millis();
+        drawCurtainCloseRow(0, animLine0, animStep);
+        drawCurtainCloseRow(1, animLine1, animStep);
+        animStep++;
+        if (animStep > (LCD_COLS / 2) + 1) {
+          curAnim = ANIM_NONE;
+          setLcdBacklight(false);
+        }
+      }
+    }
+    return true;
+  }
+
+  return false;
+}
+
+void startGreeting() {
+  cancelLcdAnimation();
+  bool day = isDaylight();
+  activeGreeting = day ? String(cfg.msgMorning) : String(cfg.msgEvening);
+  LOGF("LCD", "Start greeting '%s' (LDR=%d, %s)", activeGreeting.c_str(), cachedLdrRaw, day ? "DAY" : "NIGHT");
+  setLcdBacklight(true);
+  if (lcdFound) lcd.clear();
+  greetActive = true;
+  greetBlanked = false;
+  greetStartMs = millis();
+  greetAnimStep = 0;
+  greetAnimLastMs = 0;
+  if (cfg.greetAnim == 2) lcdWriteLine(0, activeGreeting);
+}
+
+void updateGreetingAnimation() {
+  if (!greetActive) return;
+
+  if (!greetBlanked) {
+    if (cfg.greetAnim == 0) {
+      if (greetAnimStep <= activeGreeting.length() && hasElapsed(greetAnimLastMs, 75)) {
+        greetAnimLastMs = millis();
+        lcdWriteLine(0, activeGreeting.substring(0, greetAnimStep));
+        greetAnimStep++;
+      }
+    } else if (cfg.greetAnim == 1) {
+      if (greetAnimStep <= LCD_COLS && hasElapsed(greetAnimLastMs, 55)) {
+        greetAnimLastMs = millis();
+        int spaces = max(0, (int)LCD_COLS - (int)greetAnimStep);
+        String line = "";
+        for (int i = 0; i < spaces; i++) line += ' ';
+        line += activeGreeting;
+        lcdWriteLine(0, line);
+        greetAnimStep++;
+      }
+    }
+
+    if (hasElapsed(greetStartMs, cfg.greetHoldMs + 1200)) {
+      if (lcdFound) lcd.clear();
+      greetBlanked = true;
+      LOGF("LCD", "Greeting blanked (backlight on for %lu ms)", (unsigned long)cfg.lcdIdleMs);
+    }
+  } else {
+    if (hasElapsed(lcdTurnOnMs, cfg.lcdIdleMs)) {
+      setLcdBacklight(false);
+      greetActive = false;
+      LOGF("LCD", "Idle backlight timeout — LCD OFF");
+    }
+  }
+}
+
+String buildEconomyScale() {
+  if (obd.gear == 'N' || obd.speedKmh < 5.0f) return " [IDLE]";
+  float mid = (cfg.optRpmMin + cfg.optRpmMax) * 0.5f;
+  float halfSpan = max(200.0f, (cfg.optRpmMax - cfg.optRpmMin) * 0.5f);
+  float norm = (obd.rpm - mid) / halfSpan;
+  int pos = 2;
+  if (norm < -1.1f)      pos = 0;
+  else if (norm < -0.4f) pos = 1;
+  else if (norm <= 0.4f) pos = 2;
+  else if (norm <= 1.1f) pos = 3;
+  else                   pos = 4;
+
+  char bar[8] = "L-----H";
+  bar[1 + pos] = '*';
+  return String(bar);
+}
+
+static void drawEconomyHud() {
+  char row0[17], row1[17];
+  String scale = buildEconomyScale();
+  snprintf(row0, sizeof(row0), "%4.1fL/100   GR:%c", obd.avgL100, obd.gear);
+  int km = constrain((int)obd.kmLeft, 0, 999);
+  snprintf(row1, sizeof(row1), "%3d left %7s", km, scale.c_str());
+  lcdWriteLine(0, row0);
+  lcdWriteLine(1, row1);
+}
+
+static void drawProchargerHud() {
+  // Performance (VCT) HUD:
+  // Row 0: "285HP   4800 RPM"
+  // Row 1: "IGN+19° G:3  95%"
+  char row0[17], row1[17];
+  int hp   = constrain((int)roundf(obd.estHp), 0, 999);
+  int rpm  = constrain((int)obd.rpm, 0, 9999);
+  int adv  = constrain((int)roundf(obd.timingAdvDeg), -64, 63);
+  int load = constrain((int)roundf(obd.loadPct), 0, 100);
+  snprintf(row0, sizeof(row0), "%3dHP   %4d RPM", hp, rpm);
+  snprintf(row1, sizeof(row1), "IGN%+3d\xDF G:%c %3d%%", adv, obd.gear, load);
+  lcdWriteLine(0, row0);
+  lcdWriteLine(1, row1);
+}
+
+
+static void drawObdScanHud() {
+  char row0[17], row1[17];
+  snprintf(row0, sizeof(row0), "OBD: SCANNING...");
+  snprintf(row1, sizeof(row1), "BATT:%4.1fV  G:%c ", battVolts, obd.gear);
+  lcdWriteLine(0, row0);
+  lcdWriteLine(1, row1);
+}
+
+void renderDrivingLcd() {
+  // Let wave splash or performance-mode intro finish before drawing live HUD
+  if (updateLcdAnimation()) return;
+
+  static uint32_t lastDrawMs = 0;
+  if (!hasElapsed(lastDrawMs, 250)) return;
+  lastDrawMs = millis();
+
+  if (!obd.bleConnected) {
+    drawObdScanHud();
+    return;
+  }
+
+  bool useProcharger = sim.enabled ? sim.perfMode : cfg.prochargerMode;
+  if (useProcharger) drawProchargerHud();
+  else               drawEconomyHud();
+}
+
+void renderSimScreenOverride() {
+  static uint32_t lastDrawMs = 0;
+
+  if (sim.screenOverride == SIM_SCR_GREETING) {
+    updateGreetingAnimation();
+    return;
+  }
+
+  if (sim.screenOverride == SIM_SCR_SPLASH ||
+      sim.screenOverride == SIM_SCR_PERF_INTRO ||
+      sim.screenOverride == SIM_SCR_TURNOFF) {
+    if (updateLcdAnimation()) return;
+    // Once intro animations finish, show the target live HUD automatically
+    if (sim.screenOverride == SIM_SCR_TURNOFF) return;
+    if (!hasElapsed(lastDrawMs, 250)) return;
+    lastDrawMs = millis();
+    if (sim.screenOverride == SIM_SCR_PERF_INTRO || sim.perfMode) drawProchargerHud();
+    else                                                          drawEconomyHud();
+    return;
+  }
+
+  if (!hasElapsed(lastDrawMs, 200)) return;
+  lastDrawMs = millis();
+
+  switch (sim.screenOverride) {
+    case SIM_SCR_OFF:
+      if (lcdBacklightOn) setLcdBacklight(false);
+      break;
+    case SIM_SCR_ECONOMY:
+      if (!lcdBacklightOn) setLcdBacklight(true);
+      drawEconomyHud();
+      break;
+    case SIM_SCR_PROCHARGER:
+      if (!lcdBacklightOn) setLcdBacklight(true);
+      drawProchargerHud();
+      break;
+    case SIM_SCR_OBD_SCAN:
+      if (!lcdBacklightOn) setLcdBacklight(true);
+      drawObdScanHud();
+      break;
+    default:
+      break;
+  }
+}
+==> Hardware.cpp <==
+#include "Hardware.h"
+#include "Storage.h"
+#include "SimMode.h"
+
+LiquidCrystal_I2C   lcd(LCD_I2C_ADDR, LCD_COLS, LCD_ROWS);
+DFRobotDFPlayerMini dfPlayer;
+
+bool     dfReady            = false;
+bool     lcdFound           = false;
+bool     lcdBacklightOn     = false;
+bool     redLedState        = false;
+bool     greenLedState      = false;
+bool     rlyIgnState        = false;
+bool     rlyStartState      = false;
+bool     manualTestOverride = false;
+uint32_t lcdTurnOnMs        = 0;
+
+float    battVolts      = 0.0f;
+int      rawVoltMv      = 0;
+float    baselineVolts  = 0.0f;
+uint32_t lastBaselineMs = 0;
+int      cachedLdrRaw   = 0;
+bool     cachedIsDay    = true;
+
+// Tracks when Red LED was last turned OFF so LDR never reads during LED glow/decay
+static uint32_t redLedOffMs   = 0;
+static int8_t   currentDfVol  = -1;
+
+DebouncedPin inDoor    = {PIN_DOOR,    true,  false, false, 0};
+DebouncedPin inNeutral = {PIN_N_SENSE, true,  false, false, 0};
+DebouncedPin inBlinker = {PIN_BLINKER, false, false, false, 0};
+DebouncedPin inLock    = {PIN_LOCK,    false, false, false, 0};
+
+static const BeepStep* curBeepSeq     = nullptr;
+static uint8_t         curBeepLen     = 0;
+static uint8_t         curBeepIdx     = 0;
+static uint32_t        curBeepStartMs = 0;
+
+const BeepStep BEEP_STARTUP[7]  = {{1047, 90}, {0, 25}, {1319, 90}, {0, 25}, {1568, 90}, {0, 25}, {2093, 180}};
+const BeepStep BEEP_SENSED[3]   = {{1800, 90}, {0, 60}, {2200, 90}};
+const BeepStep BEEP_IGN_ON[3]   = {{1200, 150}, {0, 80}, {1600, 200}};
+const BeepStep BEEP_CRANK[5]    = {{2400, 80}, {0, 60}, {2400, 80}, {0, 60}, {2400, 80}};
+const BeepStep BEEP_STARTED[3]  = {{1500, 100}, {2000, 100}, {2600, 220}};
+const BeepStep BEEP_SHUTDOWN[3] = {{2000, 140}, {0, 60}, {1200, 250}};
+const BeepStep BEEP_FAULT[5]    = {{500, 300}, {0, 120}, {500, 300}, {0, 120}, {500, 400}};
+
+void scanI2CBus() {
+  LOGF("I2C", "Scanning I2C bus (SDA=%d, SCL=%d)...", PIN_LCD_SDA, PIN_LCD_SCL);
+  int count = 0;
+  for (uint8_t addr = 1; addr < 127; addr++) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) {
+      LOGF("I2C", "  -> Found device at 0x%02X%s", addr, (addr == LCD_I2C_ADDR) ? " (MATCHES LCD)" : "");
+      if (addr == LCD_I2C_ADDR) lcdFound = true;
+      count++;
+    }
+  }
+  if (count == 0) LOGF("I2C", "  -> WARNING: No I2C devices found!");
+}
+
+void applyPinPolarities() {
+  inDoor.activeLow    = cfg.doorActiveLow;
+  inNeutral.activeLow = cfg.neutralActiveLow;
+  inBlinker.activeLow = !cfg.blinkerActiveHigh;
+  inLock.activeLow    = !cfg.lockActiveHigh;
+
+  pinMode(PIN_DOOR,    cfg.doorActiveLow     ? INPUT_PULLUP : INPUT_PULLDOWN);
+  pinMode(PIN_N_SENSE, cfg.neutralActiveLow  ? INPUT_PULLUP : INPUT_PULLDOWN);
+  pinMode(PIN_BLINKER, cfg.blinkerActiveHigh ? INPUT_PULLDOWN : INPUT_PULLUP);
+  pinMode(PIN_LOCK,    INPUT_PULLDOWN);
+}
+
+void forcePhysicalRelaysOff() {
+  int offLevel = cfg.relayActiveHigh ? LOW : HIGH;
+  digitalWrite(PIN_RLY_IGN,   offLevel);
+  digitalWrite(PIN_RLY_START, offLevel);
+}
+
+void setRelay(uint8_t pin, bool on, bool &stateVar) {
+  if (sim.enabled) {
+    forcePhysicalRelaysOff();
+    if (stateVar != on) {
+      LOGF("SIM", "VIRTUAL RELAY GPIO %d (%s) -> %s [PHYSICAL PIN LOCKED OFF]",
+           pin, (pin == PIN_RLY_IGN) ? "RLY1_IGN" : "RLY2_START", on ? "ON" : "OFF");
+    }
+    stateVar = on;
+    return;
+  }
+
+  if (stateVar != on) {
+    LOGF("RELAY", "Pin GPIO %d (%s) -> %s", pin, (pin == PIN_RLY_IGN) ? "RLY1_IGN" : "RLY2_START", on ? "ON" : "OFF");
+  }
+  stateVar = on;
+  digitalWrite(pin, (on == cfg.relayActiveHigh) ? HIGH : LOW);
+}
+
+void setRedLed(bool on) {
+  if (redLedState && !on) {
+    redLedOffMs = millis(); // Start CdS dark-recovery timer
+  }
+  redLedState = on;
+  digitalWrite(PIN_LED_RED, on ? HIGH : LOW);
+}
+
+void setGreenLed(bool on) {
+  greenLedState = on;
+  digitalWrite(PIN_LED_GREEN, on ? HIGH : LOW);
+}
+
+void setLcdBacklight(bool on) {
+  lcdBacklightOn = on;
+  if (!lcdFound) return;
+  if (on) {
+    lcd.backlight();
+    lcdTurnOnMs = millis();
+  } else {
+    lcd.clear();
+    lcd.noBacklight();
+  }
+}
+
+void lcdWriteLine(uint8_t row, const String &text) {
+  if (!lcdFound) return;
+  char buf[LCD_COLS + 1];
+  memset(buf, ' ', LCD_COLS);
+  buf[LCD_COLS] = '\0';
+  size_t len = min((size_t)LCD_COLS, text.length());
+  memcpy(buf, text.c_str(), len);
+  lcd.setCursor(0, row);
+  lcd.print(buf);
+}
+
+void startBuzzer(const BeepStep* seq, uint8_t len) {
+  curBeepSeq = seq;
+  curBeepLen = len;
+  curBeepIdx = 0;
+  curBeepStartMs = millis();
+  if (seq[0].freq > 0) tone(PIN_BUZZER, seq[0].freq);
+  else noTone(PIN_BUZZER);
+}
+
+void updateBuzzer() {
+  if (!curBeepSeq) return;
+  if (hasElapsed(curBeepStartMs, curBeepSeq[curBeepIdx].durMs)) {
+    curBeepIdx++;
+    if (curBeepIdx >= curBeepLen) {
+      noTone(PIN_BUZZER);
+      curBeepSeq = nullptr;
+      return;
+    }
+    curBeepStartMs = millis();
+    if (curBeepSeq[curBeepIdx].freq > 0) tone(PIN_BUZZER, curBeepSeq[curBeepIdx].freq);
+    else noTone(PIN_BUZZER);
+  }
+}
+
+/*
+ * STRICT LDR ISOLATION (Red LED sits physically beside the photoresistor):
+ *  - forceLedOff == false (background polls): NEVER reads if Red LED is ON or
+ *    turned off less than LDR_RED_LED_SETTLE_MS (80 ms) ago; returns cached value.
+ *  - forceLedOff == true (door greeting / boot): forces Red LED OFF, waits the
+ *    full CdS dark-recovery window, reads ADC, and leaves Red LED OFF.
+ */
+int readPhotoresistorSafe(bool forceLedOff) {
+  if (sim.enabled) {
+    cachedLdrRaw = sim.ldrRaw;
+    cachedIsDay = cfg.ldrHighIsBright ? (cachedLdrRaw >= cfg.ldrThreshold) : (cachedLdrRaw <= cfg.ldrThreshold);
+    return cachedLdrRaw;
+  }
+
+  if (!forceLedOff) {
+    if (redLedState || !hasElapsed(redLedOffMs, LDR_RED_LED_SETTLE_MS)) {
+      return cachedLdrRaw;
+    }
+  } else {
+    if (redLedState) {
+      setRedLed(false);
+    }
+    uint32_t waited = millis() - redLedOffMs;
+    if (waited < LDR_RED_LED_SETTLE_MS) {
+      delay(LDR_RED_LED_SETTLE_MS - waited);
+    }
+  }
+
+  uint32_t sum = 0;
+  for (int i = 0; i < 4; i++) {
+    sum += analogRead(PIN_LDR);
+  }
+  cachedLdrRaw = (int)(sum / 4);
+  cachedIsDay = cfg.ldrHighIsBright ? (cachedLdrRaw >= cfg.ldrThreshold) : (cachedLdrRaw <= cfg.ldrThreshold);
+  return cachedLdrRaw;
+}
+
+bool isDaylight() {
+  readPhotoresistorSafe(true); // Guarantees Red LED is OFF & settled before greeting
+  return cachedIsDay;
+}
+
+float readBatteryVoltage() {
+  if (sim.enabled) {
+    battVolts = sim.volts;
+    rawVoltMv = (int)(((sim.volts - cfg.voltOffset) / max(0.1f, cfg.voltScale)) * 1000.0f);
+    return battVolts;
+  }
+
+  uint32_t sumMv = 0;
+  for (int i = 0; i < 8; i++) {
+    sumMv += analogReadMilliVolts(PIN_12V_SENSE);
+  }
+  rawVoltMv = (int)(sumMv / 8);
+  battVolts = ((float)rawVoltMv / 1000.0f) * cfg.voltScale + cfg.voltOffset;
+  return battVolts;
+}
+
+bool updateDebounced(DebouncedPin &d) {
+  bool raw = digitalRead(d.pin);
+  if (d.activeLow) raw = !raw;
+  if (raw != d.lastRaw) {
+    d.lastRaw = raw;
+    d.lastChangeMs = millis();
+  }
+  if (hasElapsed(d.lastChangeMs, cfg.debounceMs)) {
+    d.stableState = raw;
+  }
+  return d.stableState;
+}
+
+void setDfVolume(uint8_t vol) {
+  vol = constrain(vol, (uint8_t)0, (uint8_t)30);
+  if (!dfReady || currentDfVol == (int8_t)vol) return;
+  dfPlayer.volume(vol);
+  currentDfVol = (int8_t)vol;
+  delay(25); // Give DFPlayer UART parser brief breathing room before playFolder()
+}
+
+// Plays folder/track at `volumeOverride` (or full `cfg.dfVolume` when omitted)
+void playDfTrack(uint8_t folder, uint8_t track, int8_t volumeOverride) {
+  uint8_t targetVol = (volumeOverride >= 0) ? (uint8_t)constrain(volumeOverride, 0, 30) : cfg.dfVolume;
+  LOGF("AUDIO", "Play folder=%u track=%u vol=%u (dfReady=%d)", folder, track, targetVol, dfReady);
+  if (!dfReady) return;
+  setDfVolume(targetVol);
+  dfPlayer.playFolder(folder, track);
+}
+==> ObdBle.cpp <==
+#include "ObdBle.h"
+#include "Storage.h"
+#include "Hardware.h"
+#include "PowerModes.h"
+#include "SimMode.h"
+#include <BLEDevice.h>
+#include <BLEUtils.h>
+#include <BLEScan.h>
+#include <BLEClient.h>
+
+ObdData obd;
+
+static const char* BLE_SVC_UUID_1 = "000018f0-0000-1000-8000-00805f9b34fb";
+static const char* BLE_RX_UUID_1  = "00002af0-0000-1000-8000-00805f9b34fb";
+static const char* BLE_TX_UUID_1  = "00002af1-0000-1000-8000-00805f9b34fb";
+static const char* BLE_SVC_UUID_2 = "e7810a71-73ae-499d-8c15-faa9aef0c3f2";
+static const char* BLE_RW_UUID_2  = "bef8d6c9-9c21-4c9e-b632-bd58c1009f9f";
+
+static const int ECON_BINS = 100;
+static float    econDistBins[ECON_BINS] = {0};
+static float    econFuelBins[ECON_BINS] = {0};
+static int      econBinIdx              = 0;
+static float    econTotalDistSaved      = 0.0f;
+static uint32_t lastFuelIntegrateMs     = 0;
+
+static bool                     bleStackInited   = false;
+static BLEClient*               pBleClient       = nullptr;
+static BLERemoteCharacteristic* pBleTxChar       = nullptr;
+static BLERemoteCharacteristic* pBleRxChar       = nullptr;
+static BLEAdvertisedDevice*     targetBleDevice  = nullptr;
+static bool                     bleDoConnect     = false;
+static bool                     bleScanning      = false;
+static String                   bleRxBuffer      = "";
+static bool                     bleRespReady     = false;
+static uint32_t                 lastBleAttemptMs = 0;
+static uint32_t                 lastObdPollMs    = 0;
+static uint8_t                  obdInitStep      = 0;
+static uint8_t                  obdPollStep      = 0;
+static bool                     obdWaitingResp   = false;
+static uint32_t                 obdCmdSentMs     = 0;
+
+static void bleNotifyCallback(BLERemoteCharacteristic* pChar, uint8_t* pData, size_t length, bool isNotify) {
+  (void)pChar; (void)isNotify;
+  for (size_t i = 0; i < length; i++) {
+    char c = (char)pData[i];
+    if (c == '>') bleRespReady = true;
+    else if (c != '\r' && c != '\n') bleRxBuffer += c;
+  }
+}
+
+class BleScanCB : public BLEAdvertisedDeviceCallbacks {
+  void onResult(BLEAdvertisedDevice advertisedDevice) {
+    String devName = String(advertisedDevice.getName().c_str());
+    if (devName.length() > 0) {
+      LOGF("BLE", "Saw device: '%s' (%s)", devName.c_str(), advertisedDevice.getAddress().toString().c_str());
+    }
+    if (devName.equalsIgnoreCase(cfg.bleName)) {
+      LOGF("BLE", "MATCH FOUND: '%s' — stopping scan", devName.c_str());
+      BLEDevice::getScan()->stop();
+      if (targetBleDevice) delete targetBleDevice;
+      targetBleDevice = new BLEAdvertisedDevice(advertisedDevice);
+      bleDoConnect = true;
+      bleScanning = false;
+    }
+  }
+};
+
+class BleClientCB : public BLEClientCallbacks {
+  void onConnect(BLEClient* pclient) {
+    (void)pclient;
+    obd.bleConnected = true;
+    LOGF("BLE", "Connected to OBD-II adapter");
+  }
+  void onDisconnect(BLEClient* pclient) {
+    (void)pclient;
+    obd.bleConnected = false;
+    obd.elmInitialized = false;
+    obdWaitingResp = false;
+    LOGF("BLE", "Disconnected from OBD-II adapter");
+  }
+};
+
+static BleScanCB   bleScanCallbackObj;
+static BleClientCB bleClientCallbackObj;
+
+void bleInitStack() {
+  if (!bleStackInited) {
+    LOGF("BLE", "Initializing BLE stack...");
+    BLEDevice::init("TruckInfoDeck");
+    bleStackInited = true;
+  }
+  lastBleAttemptMs = 0;
+}
+
+void bleStopAndFree() {
+  if (pBleClient && pBleClient->isConnected()) {
+    LOGF("BLE", "Disconnecting BLE client...");
+    pBleClient->disconnect();
+  }
+  obd.bleConnected = false;
+  obd.elmInitialized = false;
+  obd.lastUpdateMs = 0;
+  bleDoConnect = false;
+  bleScanning = false;
+}
+
+bool obdHasSignal() {
+  if (sim.enabled) {
+    return sim.obdSignal || (sim.obdConnected && (sim.rpm > 10.0f || sim.speedKmh > 0.5f));
+  }
+  return obd.bleConnected && obd.lastUpdateMs != 0 && !hasElapsed(obd.lastUpdateMs, 4000);
+}
+
+static bool bleConnectToVlink() {
+  if (!targetBleDevice) return false;
+  LOGF("BLE", "Connecting to %s...", targetBleDevice->getAddress().toString().c_str());
+  if (!pBleClient) {
+    pBleClient = BLEDevice::createClient();
+    pBleClient->setClientCallbacks(&bleClientCallbackObj);
+  }
+  if (!pBleClient->connect(targetBleDevice)) {
+    LOGF("BLE", "Connect FAILED");
+    return false;
+  }
+
+  BLERemoteService* svc = pBleClient->getService(BLE_SVC_UUID_1);
+  if (svc) {
+    LOGF("BLE", "Using GATT Profile 1 (18F0)");
+    pBleRxChar = svc->getCharacteristic(BLE_RX_UUID_1);
+    pBleTxChar = svc->getCharacteristic(BLE_TX_UUID_1);
+  } else {
+    svc = pBleClient->getService(BLE_SVC_UUID_2);
+    if (svc) {
+      LOGF("BLE", "Using GATT Profile 2 (E7810A71)");
+      pBleRxChar = svc->getCharacteristic(BLE_RW_UUID_2);
+      pBleTxChar = pBleRxChar;
+    }
+  }
+
+  if (!pBleRxChar || !pBleTxChar) {
+    LOGF("BLE", "GATT characteristics NOT found! Disconnecting.");
+    pBleClient->disconnect();
+    return false;
+  }
+  if (pBleRxChar->canNotify()) {
+    pBleRxChar->registerForNotify(bleNotifyCallback);
+  }
+
+  obd.bleConnected = true;
+  obd.elmInitialized = false;
+  obdInitStep = 0;
+  obdWaitingResp = false;
+  return true;
+}
+
+static void obdSendCmd(const String &cmd) {
+  if (!obd.bleConnected || !pBleTxChar) return;
+  bleRxBuffer = "";
+  bleRespReady = false;
+  String full = cmd + "\r";
+  pBleTxChar->writeValue((uint8_t*)full.c_str(), full.length(), false);
+  obdWaitingResp = true;
+  obdCmdSentMs = millis();
+}
+
+static int parseHexByte(const String &s, int idx) {
+  if (idx + 2 > (int)s.length()) return -1;
+  char tmp[3] = {s[idx], s[idx + 1], '\0'};
+  return (int)strtol(tmp, nullptr, 16);
+}
+
+static void parseObdResponse(const String &raw) {
+  String s = raw;
+  s.replace(" ", "");
+  s.toUpperCase();
+  int pos = s.indexOf("41");
+  if (pos < 0 || pos + 6 > (int)s.length()) return;
+
+  int pid = parseHexByte(s, pos + 2);
+  int A   = parseHexByte(s, pos + 4);
+  int B   = parseHexByte(s, pos + 6);
+  if (pid < 0 || A < 0) return;
+
+  obd.lastUpdateMs = millis();
+  switch (pid) {
+    case 0x0C: if (B >= 0) obd.rpm = ((A * 256.0f) + B) / 4.0f; break;      // Engine RPM
+    case 0x0D: obd.speedKmh = (float)A; break;                              // Speed (km/h)
+    case 0x10: if (B >= 0) obd.mafGs = ((A * 256.0f) + B) / 100.0f; break;  // MAF (g/s)
+    case 0x2F: obd.fuelPct = (A * 100.0f) / 255.0f; break;                  // Fuel Level (%)
+    case 0x0E: obd.timingAdvDeg = (A / 2.0f) - 64.0f; break;                // Ignition Timing Advance (° BTDC)
+    case 0x04: obd.loadPct = (A * 100.0f) / 255.0f; break;                  // Engine Load (%)
+  }
+}
+
+static void applySimulatedObd() {
+  obd.bleConnected   = sim.obdConnected;
+  obd.elmInitialized = sim.obdConnected;
+  if (!sim.obdConnected) return;
+
+  obd.rpm          = sim.engineRunning ? sim.rpm : 0.0f;
+  obd.speedKmh     = sim.speedKmh;
+  obd.fuelPct      = sim.fuelPct;
+  obd.loadPct      = sim.pedalPct;
+  obd.timingAdvDeg = sim.engineRunning ? sim.timingAdvDeg : 0.0f;
+  obd.mafGs        = sim.engineRunning ? (4.0f + (obd.rpm / 1000.0f) * (3.5f + 0.55f * sim.pedalPct)) : 0.0f;
+  if (sim.obdSignal || obd.rpm > 10.0f || obd.speedKmh > 0.5f) {
+    obd.lastUpdateMs = millis();
+  }
+}
+
+void updateFuelAndGear() {
+  uint32_t now = millis();
+  if (lastFuelIntegrateMs == 0) lastFuelIntegrateMs = now;
+  float dtSec = (now - lastFuelIntegrateMs) / 1000.0f;
+  lastFuelIntegrateMs = now;
+
+  // Live estimated flywheel HP from MAF airflow
+  obd.estHp = max(0.0f, obd.mafGs * cfg.hpMafFactor);
+
+  if (inNeutral.stableState || obd.speedKmh < 3.0f || obd.rpm < 400.0f) {
+    obd.gear = 'N';
+  } else {
+    float measuredRatio = (obd.rpm * cfg.tireCircM * 60.0f) / (obd.speedKmh * 1000.0f * cfg.diffRatio);
+    const char labels[6] = {'L', '1', '2', '3', '4', '5'};
+    int bestIdx = -1;
+    float bestErr = 999.0f;
+    for (int i = 0; i < 6; i++) {
+      float err = fabsf(measuredRatio - cfg.gearRatios[i]) / cfg.gearRatios[i];
+      if (err < bestErr) { bestErr = err; bestIdx = i; }
+    }
+    obd.gear = (bestIdx >= 0 && bestErr < 0.18f) ? labels[bestIdx] : '-';
+  }
+
+  if (dtSec > 0.0f && dtSec < 5.0f && obd.mafGs > 0.5f) {
+    float fuelL = (obd.mafGs / 10951.5f) * dtSec;
+    float distKm = (obd.speedKmh / 3600.0f) * dtSec;
+    if (obd.speedKmh > 5.0f && distKm > 0.0f) {
+      obd.instL100 = constrain((fuelL / distKm) * 100.0f, 3.0f, 99.9f);
+    }
+
+    if (sim.enabled && obd.speedKmh > 5.0f) {
+      obd.avgL100 = obd.avgL100 * 0.92f + obd.instL100 * 0.08f;
+    } else if (!sim.enabled) {
+      float binSizeKm = max(0.1f, cfg.econWindowKm / (float)ECON_BINS);
+      econDistBins[econBinIdx] += distKm;
+      econFuelBins[econBinIdx] += fuelL;
+      econTotalDistSaved += distKm;
+
+      if (econDistBins[econBinIdx] >= binSizeKm) {
+        econBinIdx = (econBinIdx + 1) % ECON_BINS;
+        econDistBins[econBinIdx] = 0.0f;
+        econFuelBins[econBinIdx] = 0.0f;
+      }
+
+      float sumDist = 0.0f, sumFuel = 0.0f;
+      for (int i = 0; i < ECON_BINS; i++) {
+        sumDist += econDistBins[i];
+        sumFuel += econFuelBins[i];
+      }
+      if (sumDist > 0.5f) {
+        obd.avgL100 = constrain((sumFuel / sumDist) * 100.0f, 5.0f, 99.9f);
+      }
+
+      if (econTotalDistSaved >= 5.0f) {
+        econTotalDistSaved = 0.0f;
+        saveAvgEconomy(obd.avgL100);
+      }
+    }
+  }
+
+  float remLiters = (obd.fuelPct / 100.0f) * cfg.tankLiters;
+  obd.kmLeft = (obd.avgL100 > 1.0f) ? (remLiters / (obd.avgL100 / 100.0f)) : 0.0f;
+}
+
+void updateObdBle() {
+  if (sim.enabled) {
+    applySimulatedObd();
+    return;
+  }
+
+  if (wifiActive) return;
+
+  if (bleDoConnect) {
+    bleDoConnect = false;
+    bleConnectToVlink();
+    return;
+  }
+
+  if (!obd.bleConnected) {
+    if (!bleScanning && hasElapsed(lastBleAttemptMs, 6000)) {
+      lastBleAttemptMs = millis();
+      bleScanning = true;
+      LOGF("BLE", "Scanning for '%s' (2s)...", cfg.bleName);
+      BLEScan* scan = BLEDevice::getScan();
+      scan->setAdvertisedDeviceCallbacks(&bleScanCallbackObj, false);
+      scan->setActiveScan(true);
+      scan->start(2, false);
+      bleScanning = false;
+    }
+    return;
+  }
+
+  if (obdWaitingResp) {
+    if (bleRespReady) {
+      obdWaitingResp = false;
+      if (!obd.elmInitialized) {
+        LOGF("OBD", "Init step %u resp: '%s'", obdInitStep, bleRxBuffer.c_str());
+        obdInitStep++;
+      } else {
+        parseObdResponse(bleRxBuffer);
+      }
+    } else if (hasElapsed(obdCmdSentMs, 1500)) {
+      LOGF("OBD", "Response timeout (init=%d, step=%u)", obd.elmInitialized, obdInitStep);
+      obdWaitingResp = false;
+    }
+    return;
+  }
+
+  if (!obd.elmInitialized) {
+    const char* initCmds[] = {"ATZ", "ATE0", "ATL0", "ATS0", "ATH0", cfg.obdProto};
+    if (obdInitStep < 6) {
+      LOGF("OBD", "Sending init[%u]: %s", obdInitStep, initCmds[obdInitStep]);
+      obdSendCmd(initCmds[obdInitStep]);
+    } else {
+      obd.elmInitialized = true;
+      LOGF("OBD", "ELM327 initialized and ready");
+    }
+    return;
+  }
+
+  if (hasElapsed(lastObdPollMs, 180)) {
+    lastObdPollMs = millis();
+    if (cfg.prochargerMode) {
+      // Performance (VCT) Mode: RPM, Speed, Ignition Timing Advance, Engine Load, MAF (for HP)
+      const char* pids[] = {"010C", "010D", "010E", "0104", "0110"};
+      obdSendCmd(pids[obdPollStep % 5]);
+    } else {
+      const char* pids[] = {"010C", "010D", "0110", "012F"};
+      obdSendCmd(pids[obdPollStep % 4]);
+    }
+    obdPollStep++;
+  }
+}
+
+==> PowerModes.cpp <==
+#include "PowerModes.h"
+#include "Storage.h"
+#include "Hardware.h"
+#include "Display.h"
+#include "ObdBle.h"
+#include "RemoteStart.h"
+#include "WebPortal.h"
+#include "SimMode.h"
+#include <WiFi.h>
+#include "driver/gpio.h"
+#include "esp_sleep.h"
+
+SystemMode        sysMode          = SYS_OFF_AWAKE;
+bool              wifiActive       = false;
+volatile uint32_t lastActivityMs   = 0;
+volatile uint32_t wifiGraceUntilMs = 0;
+
+static bool wifiEventsAttached = false;
+
+const char* modeToStr(SystemMode m) {
+  switch (m) {
+    case SYS_OFF_AWAKE:    return "OFF_AWAKE";
+    case SYS_OFF_SLEEP:    return "OFF_SLEEP";
+    case SYS_REMOTE_START: return "REMOTE_START";
+    case SYS_DRIVING:      return "DRIVING";
+  }
+  return "?";
+}
+
+void touchActivity() {
+  lastActivityMs = millis();
+}
+
+bool inWifiConnectGrace() {
+  return (int32_t)(wifiGraceUntilMs - millis()) > 0;
+}
+
+static void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+  switch (event) {
+    case ARDUINO_EVENT_WIFI_AP_START:
+      LOGF("WIFI", "AP STARTED | SSID='%s' | IP=%s | Ch=%d",
+           cfg.wifiSsid, WiFi.softAPIP().toString().c_str(), DEFAULT_WIFI_CHANNEL);
+      break;
+    case ARDUINO_EVENT_WIFI_AP_STOP:
+      LOGF("WIFI", "AP STOPPED");
+      break;
+    case ARDUINO_EVENT_WIFI_AP_STACONNECTED:
+      touchActivity();
+      wifiGraceUntilMs = millis() + WIFI_CONNECT_GRACE_MS;
+      LOGF("WIFI", ">>> CLIENT CONNECTED | MAC=%02X:%02X:%02X:%02X:%02X:%02X | Pausing ADC %dms | Heap=%u",
+           info.wifi_ap_staconnected.mac[0], info.wifi_ap_staconnected.mac[1],
+           info.wifi_ap_staconnected.mac[2], info.wifi_ap_staconnected.mac[3],
+           info.wifi_ap_staconnected.mac[4], info.wifi_ap_staconnected.mac[5],
+           WIFI_CONNECT_GRACE_MS, ESP.getFreeHeap());
+      break;
+    case ARDUINO_EVENT_WIFI_AP_STAIPASSIGNED:
+      touchActivity();
+      LOGF("WIFI", ">>> CLIENT IP ASSIGNED | IP=%s | Heap=%u",
+           IPAddress(info.wifi_ap_staipassigned.ip.addr).toString().c_str(), ESP.getFreeHeap());
+      break;
+    case ARDUINO_EVENT_WIFI_AP_STADISCONNECTED:
+      LOGF("WIFI", ">>> CLIENT DISCONNECTED | Reason=%d | Heap=%u",
+           info.wifi_ap_stadisconnected.reason, ESP.getFreeHeap());
+      break;
+    default:
+      break;
+  }
+}
+
+void startWifiPortal() {
+  if (wifiActive) return;
+  bleStopAndFree();
+  LOGF("WIFI", "Initializing SoftAP (Heap=%u)...", ESP.getFreeHeap());
+
+  if (!wifiEventsAttached) {
+    WiFi.onEvent(onWiFiEvent);
+    wifiEventsAttached = true;
+  }
+
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_AP);
+  WiFi.setSleep(false);
+
+  const char* passToUse = (strlen(cfg.wifiPass) >= 8) ? cfg.wifiPass : DEFAULT_WIFI_PASS;
+  bool ok = WiFi.softAP(cfg.wifiSsid, passToUse, DEFAULT_WIFI_CHANNEL, 0, 4);
+  if (!ok) {
+    LOGF("WIFI", "ERROR: WiFi.softAP() returned false!");
+  }
+
+  delay(150);
+  WiFi.setTxPower(DEFAULT_WIFI_TX_PWR);
+  LOGF("WIFI", "Ready IP=%s | TxPwr=%d | Heap=%u",
+       WiFi.softAPIP().toString().c_str(), (int)WiFi.getTxPower(), ESP.getFreeHeap());
+
+  server.begin();
+  wifiActive = true;
+  LOGF("HTTP", "WebServer listening at http://%s", WiFi.softAPIP().toString().c_str());
+}
+
+void stopWifiPortal() {
+  if (!wifiActive) return;
+  LOGF("WIFI", "Stopping WebServer and SoftAP...");
+  server.stop();
+  WiFi.mode(WIFI_OFF);
+  wifiActive = false;
+}
+
+void enterDrivingMode() {
+  LOGF("MODE", "Transition -> DRIVING (batt=%.2fV, wifiKeyless=%d, sim=%d)",
+       battVolts, wifiKeylessOverride, sim.enabled);
+  sysMode = SYS_DRIVING;
+  rsStage = RS_NONE;
+  setRedLed(false);
+  setGreenLed(false);
+  startTurnOnAnimation();
+
+  if (!wifiKeylessOverride && !sim.enabled) {
+    stopWifiPortal();
+    bleInitStack();
+  }
+}
+
+void enterSleepMode() {
+  if (wifiKeylessOverride || sim.enabled) return;
+  LOGF("MODE", "Idle timeout reached -> Entering SLEEP (lightSleep=%d)", cfg.enableLightSleep);
+  stopWifiPortal();
+  bleStopAndFree();
+  cancelLcdAnimation();
+  setLcdBacklight(false);
+  setGreenLed(false);
+  setRedLed(false);
+  sysMode = SYS_OFF_SLEEP;
+  setCpuFrequencyMhz(80);
+}
+
+void wakeFromSleepMode() {
+  setCpuFrequencyMhz(240);
+  setRedLed(false);
+  sysMode = SYS_OFF_AWAKE;
+  touchActivity();
+  LOGF("MODE", "Woke from SLEEP -> OFF_AWAKE");
+  startWifiPortal();
+}
+
+void runLightSleepCycle() {
+  setRedLed(true);
+  delay(cfg.secLedOnMs);
+  setRedLed(false);
+
+  if (!cfg.enableLightSleep) {
+    uint32_t waitStart = millis();
+    while (!hasElapsed(waitStart, cfg.secLedIntMs)) {
+      if (updateDebounced(inDoor) || updateDebounced(inLock) || updateDebounced(inBlinker)) {
+        wakeFromSleepMode();
+        return;
+      }
+      if (readBatteryVoltage() >= cfg.altOnVolts) {
+        wakeFromSleepMode();
+        enterDrivingMode();
+        return;
+      }
+      delay(25);
+    }
+  } else {
+    gpio_wakeup_enable((gpio_num_t)PIN_DOOR,    cfg.doorActiveLow ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
+    gpio_wakeup_enable((gpio_num_t)PIN_LOCK,    cfg.lockActiveHigh ? GPIO_INTR_HIGH_LEVEL : GPIO_INTR_LOW_LEVEL);
+    gpio_wakeup_enable((gpio_num_t)PIN_BLINKER, cfg.blinkerActiveHigh ? GPIO_INTR_HIGH_LEVEL : GPIO_INTR_LOW_LEVEL);
+    esp_sleep_enable_gpio_wakeup();
+    esp_sleep_enable_timer_wakeup((uint64_t)cfg.secLedIntMs * 1000ULL);
+    esp_light_sleep_start();
+
+    esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    if (cause == ESP_SLEEP_WAKEUP_GPIO) {
+      wakeFromSleepMode();
+    } else if (readBatteryVoltage() >= cfg.altOnVolts) {
+      wakeFromSleepMode();
+      enterDrivingMode();
+    }
+  }
+}
+==> RemoteStart.cpp <==
+#include "RemoteStart.h"
+#include "Storage.h"
+#include "Hardware.h"
+#include "Display.h"
+#include "ObdBle.h"
+#include "PowerModes.h"
+#include "SimMode.h"
+
+RemoteStage rsStage             = RS_NONE;
+bool        wifiKeylessOverride = false;
+
+static uint32_t greenBlinkLastMs = 0;
+static uint32_t rsStageStartMs   = 0;
+static uint32_t rsRunStartMs     = 0;
+static uint32_t rsLowVoltStartMs = 0;
+
+void abortRemoteStart(const char* line1, const char* line2, bool faultTone) {
+  LOGF("RSTART", "ABORT/STOP: '%s' | '%s' (fault=%d)", line1, line2, faultTone);
+  cancelLcdAnimation();
+  setRelay(PIN_RLY_START, false, rlyStartState);
+  setRelay(PIN_RLY_IGN, false, rlyIgnState);
+  setGreenLed(false);
+  wifiKeylessOverride = false;
+  rsLowVoltStartMs = 0;
+
+  if (sim.enabled && !sim.keyInIgnition) {
+    sim.engineRunning = false;
+    sim.obdSignal     = false;
+    sim.volts         = 12.40f;
+    sim.rpm           = 0.0f;
+    sim.speedKmh      = 0.0f;
+  }
+
+  startBuzzer(faultTone ? BEEP_FAULT : BEEP_SHUTDOWN, faultTone ? 5 : 3);
+  setLcdBacklight(true);
+  lcdWriteLine(0, line1);
+  lcdWriteLine(1, line2);
+  rsStage = RS_FAULT_SHOW;
+  rsStageStartMs = millis();
+}
+
+void triggerRemoteStart(bool keylessWifiMode) {
+  touchActivity();
+  LOGF("RSTART", "Triggered (keylessWifi=%d, sim=%d, currentMode=%s)",
+       keylessWifiMode, sim.enabled, modeToStr(sysMode));
+
+  // If remote start is already running/cranking, toggle it OFF
+  if (sysMode == SYS_REMOTE_START && rsStage != RS_FAULT_SHOW) {
+    abortRemoteStart("REMOTE START", "CANCELLED", false);
+    return;
+  }
+
+  // Interlock 1: Already in driving mode
+  if (sysMode == SYS_DRIVING) {
+    sysMode = SYS_REMOTE_START;
+    abortRemoteStart("START ABORTED!", "ALREADY RUNNING", true);
+    return;
+  }
+
+  // Interlock 2: Transmission MUST be in Neutral
+  if (!inNeutral.stableState) {
+    sysMode = SYS_REMOTE_START;
+    abortRemoteStart("START ABORTED!", "NOT IN NEUTRAL", true);
+    return;
+  }
+
+  // Interlock 3: Refuse if battery voltage is already >= 14.0V (alternator already charging)
+  float vNow = readBatteryVoltage();
+  if (vNow >= cfg.rsBlockVolts) {
+    LOGF("RSTART", "Blocked: voltage %.2fV >= %.2fV", vNow, cfg.rsBlockVolts);
+    sysMode = SYS_REMOTE_START;
+    abortRemoteStart("START ABORTED!", "VOLT >= 14.0V!", true);
+    return;
+  }
+
+  // Interlock 4: Refuse if OBD-II already has any live ECU signal
+  if (obdHasSignal()) {
+    LOGF("RSTART", "Blocked: OBD-II signal already present");
+    sysMode = SYS_REMOTE_START;
+    abortRemoteStart("START ABORTED!", "OBD SIGNAL ON!", true);
+    return;
+  }
+
+  cancelLcdAnimation();
+  wifiKeylessOverride = keylessWifiMode;
+  sysMode = SYS_REMOTE_START;
+  rsStage = RS_IGN_WAIT;
+  rsStageStartMs = millis();
+  rsLowVoltStartMs = 0;
+
+  setLcdBacklight(true);
+  lcdWriteLine(0, keylessWifiMode ? "WIFI KEYLESS ON" : "REMOTE START");
+  lcdWriteLine(1, "IGN ON - WAIT...");
+  setRelay(PIN_RLY_IGN, true, rlyIgnState);
+  setRelay(PIN_RLY_START, false, rlyStartState);
+  startBuzzer(BEEP_IGN_ON, 3);
+}
+
+void updateRemoteStart() {
+  if (rsStage != RS_FAULT_SHOW && hasElapsed(greenBlinkLastMs, 300)) {
+    greenBlinkLastMs = millis();
+    setGreenLed(!greenLedState);
+  }
+
+  // Poll OBD while waiting/running (live BLE in non-Wi-Fi RS_RUNNING, or simulated in Test Mode)
+  if (rsStage == RS_RUNNING || sim.enabled) {
+    updateObdBle();
+  }
+
+  // Safety Interlock A: Vehicle movement sensed via OBD-II speed -> immediate shutoff
+  if (rsStage != RS_FAULT_SHOW && obdHasSignal() && obd.speedKmh >= cfg.rsMaxSpeedKmh) {
+    LOGF("RSTART", "SPEED DETECTED (%.1f km/h >= %.1f) -> KILLING IGNITION!", obd.speedKmh, cfg.rsMaxSpeedKmh);
+    abortRemoteStart("SPEED DETECTED!", "IGNITION CUT", true);
+    return;
+  }
+
+  // Safety Interlock B: Shifter pulled out of Neutral -> cut relays (check for Key Takeover)
+  if (rsStage != RS_FAULT_SHOW && !inNeutral.stableState) {
+    LOGF("RSTART", "NEUTRAL LOST! Cutting ignition relay immediately.");
+    setRelay(PIN_RLY_START, false, rlyStartState);
+    setRelay(PIN_RLY_IGN, false, rlyIgnState);
+    setGreenLed(false);
+
+    if (sim.enabled && !sim.keyInIgnition) {
+      sim.engineRunning = false;
+      sim.obdSignal     = false;
+      sim.volts         = 12.40f;
+      sim.rpm           = 0.0f;
+    }
+
+    delay(250);
+    if (readBatteryVoltage() >= cfg.altOnVolts) {
+      LOGF("RSTART", "Engine still running after relay cut -> Key Takeover!");
+      wifiKeylessOverride = false;
+      enterDrivingMode();
+      return;
+    }
+    abortRemoteStart("NEUTRAL LOST!", "IGNITION CUT", true);
+    return;
+  }
+
+  switch (rsStage) {
+    case RS_IGN_WAIT:
+      if (hasElapsed(rsStageStartMs, cfg.ignPreCrankMs)) {
+        LOGF("RSTART", "Pre-crank wait complete -> CRANKING");
+        rsStage = RS_CRANKING;
+        rsStageStartMs = millis();
+        lcdWriteLine(0, "REMOTE START");
+        lcdWriteLine(1, "CRANKING...");
+        startBuzzer(BEEP_CRANK, 5);
+        setRelay(PIN_RLY_START, true, rlyStartState);
+      }
+      break;
+
+    case RS_CRANKING: {
+      if (sim.enabled && sim.autoFireOnCrank && hasElapsed(rsStageStartMs, 1200)) {
+        sim.engineRunning = true;
+        sim.obdSignal     = true;
+        sim.volts         = 14.20f;
+        sim.rpm           = 750.0f;
+        LOGF("SIM", "Simulated engine fired during crank -> 14.20V");
+      }
+
+      float v = readBatteryVoltage();
+      if (v >= cfg.altOnVolts) {
+        setRelay(PIN_RLY_START, false, rlyStartState);
+        LOGF("RSTART", "Alternator detected (%.2fV >= %.2fV) -> Starter OFF", v, cfg.altOnVolts);
+        rsStage = RS_RUNNING;
+        rsRunStartMs = millis();
+        rsLowVoltStartMs = 0;
+        startBuzzer(BEEP_STARTED, 3);
+        lcdWriteLine(0, wifiKeylessOverride ? "KEYLESS RUNNING" : "REMOTE RUNNING");
+        lcdWriteLine(1, "ENGINE STARTED!");
+
+        // Enable BLE OBD monitoring during lock-triggered remote start so speed is watched live
+        if (!wifiKeylessOverride && !sim.enabled) {
+          stopWifiPortal();
+          bleInitStack();
+        }
+        return;
+      }
+      if (hasElapsed(rsStageStartMs, cfg.maxCrankMs)) {
+        abortRemoteStart("CRANK TIMEOUT", "START FAILED", true);
+      }
+      break;
+    }
+
+    case RS_RUNNING: {
+      // Safety Interlock C: Voltage dips below 10.0V while engine should be running -> Fault Kill
+      if (battVolts < cfg.rsLowVoltCut) {
+        if (rsLowVoltStartMs == 0) rsLowVoltStartMs = millis();
+        if (hasElapsed(rsLowVoltStartMs, 250)) {
+          LOGF("RSTART", "CRITICAL LOW VOLT (%.2fV < %.2fV) -> KILLING TRUCK!", battVolts, cfg.rsLowVoltCut);
+          abortRemoteStart("LOW VOLT <10V!", "ENGINE STOPPED", true);
+          return;
+        }
+      } else {
+        rsLowVoltStartMs = 0;
+      }
+
+      uint32_t runElapsed = millis() - rsRunStartMs;
+      static uint32_t lastLcdUpd = 0;
+      if (hasElapsed(lastLcdUpd, 500)) {
+        lastLcdUpd = millis();
+        char buf[17];
+        if (wifiKeylessOverride) {
+          snprintf(buf, sizeof(buf), "WIFI ON %4.1fV", battVolts);
+        } else {
+          uint32_t remSec = (cfg.remoteRunMs > runElapsed) ? (cfg.remoteRunMs - runElapsed) / 1000 : 0;
+          snprintf(buf, sizeof(buf), "LEFT %02u:%02u %4.1fV", remSec / 60, remSec % 60, battVolts);
+        }
+        lcdWriteLine(0, wifiKeylessOverride ? "KEYLESS OVERRIDE" : "REMOTE RUNNING");
+        lcdWriteLine(1, buf);
+      }
+      if (!wifiKeylessOverride && hasElapsed(rsRunStartMs, cfg.remoteRunMs)) {
+        abortRemoteStart("REMOTE START", "5 MIN TIMEOUT", false);
+      }
+      break;
+    }
+
+    case RS_FAULT_SHOW:
+      if (hasElapsed(rsStageStartMs, 3000)) {
+        rsStage = RS_NONE;
+        sysMode = SYS_OFF_AWAKE;
+        if (!sim.enabled) {
+          bleStopAndFree();
+          startWifiPortal();
+        }
+        startTurnOffAnimation();
+        touchActivity();
+        LOGF("MODE", "Returned to OFF_AWAKE");
+      }
+      break;
+
+    default:
+      break;
+  }
+}
+==> SimMode.cpp <==
+#include "SimMode.h"
+#include "Storage.h"
+#include "Hardware.h"
+#include "Display.h"
+#include "ObdBle.h"
+#include "RemoteStart.h"
+#include "PowerModes.h"
+
+SimState sim;
+bool     simJustExited = false;
+
+static uint8_t  lockPulseQueue   = 0;
+static bool     lockPulsePinHigh = false;
+static uint32_t lockPulseStepMs  = 0;
+
+static bool     blinkFlashState  = false;
+static uint32_t blinkFlashLastMs = 0;
+
+void enterTestMode() {
+  if (sim.enabled) return;
+
+  forcePhysicalRelaysOff();
+  rlyIgnState = false;
+  rlyStartState = false;
+
+  sim.enabled        = true;
+  sim.perfMode       = cfg.prochargerMode;
+  sim.screenOverride = SIM_SCR_AUTO;
+  lockPulseQueue     = 0;
+  lockPulsePinHigh   = false;
+  blinkFlashState    = false;
+
+  baselineVolts = sim.volts;
+  battVolts     = sim.volts;
+  cachedLdrRaw  = sim.ldrRaw;
+  cachedIsDay   = cfg.ldrHighIsBright ? (cachedLdrRaw >= cfg.ldrThreshold) : (cachedLdrRaw <= cfg.ldrThreshold);
+
+  bleStopAndFree();
+  if (!wifiActive) startWifiPortal();
+
+  LOGF("SIM", "=== TEST MODE ENABLED (RELAYS LOCKED OFF, REAL INPUTS FROZEN) ===");
+}
+
+void exitTestMode() {
+  if (!sim.enabled) return;
+
+  forcePhysicalRelaysOff();
+  rlyIgnState = false;
+  rlyStartState = false;
+  wifiKeylessOverride = false;
+  rsStage = RS_NONE;
+  greetActive = false;
+  cancelLcdAnimation();
+  setGreenLed(false);
+  setRedLed(false);
+  setLcdBacklight(false);
+
+  sim.enabled = false;
+  sim.screenOverride = SIM_SCR_AUTO;
+  lockPulseQueue = 0;
+  lockPulsePinHigh = false;
+  simJustExited = true;
+
+  readBatteryVoltage();
+  baselineVolts = battVolts;
+  readPhotoresistorSafe(true);
+  sysMode = (battVolts >= cfg.altOnVolts) ? SYS_DRIVING : SYS_OFF_AWAKE;
+  touchActivity();
+
+  LOGF("SIM", "=== TEST MODE DISABLED (RETURNED TO LIVE HARDWARE) ===");
+}
+
+void simQueueLockPulses(uint8_t count) {
+  if (!sim.enabled || count == 0) return;
+  lockPulseQueue += count;
+  lockPulsePinHigh = false;
+  lockPulseStepMs = millis() - 200;
+  LOGF("SIM", "Queued %u simulated lock pulse(s)", count);
+}
+
+void applySimulatedInputs() {
+  inDoor.stableState    = sim.doorOpen;
+  inNeutral.stableState = sim.neutralOn;
+
+  if (sim.blinkerOn) {
+    if (hasElapsed(blinkFlashLastMs, 350)) {
+      blinkFlashLastMs = millis();
+      blinkFlashState = !blinkFlashState;
+    }
+    inBlinker.stableState = blinkFlashState;
+  } else {
+    blinkFlashState = false;
+    inBlinker.stableState = false;
+  }
+
+  if (lockPulseQueue > 0 || lockPulsePinHigh) {
+    if (hasElapsed(lockPulseStepMs, 120)) {
+      lockPulseStepMs = millis();
+      if (!lockPulsePinHigh && lockPulseQueue > 0) {
+        lockPulsePinHigh = true;
+        lockPulseQueue--;
+      } else {
+        lockPulsePinHigh = false;
+      }
+    }
+  }
+  inLock.stableState = lockPulsePinHigh;
+}
+
+void simApplyPreset(const String &preset) {
+  if (!sim.enabled) return;
+
+  if (preset == "off") {
+    sim.engineRunning = false;
+    sim.keyInIgnition = false;
+    sim.obdSignal     = false;
+    sim.volts         = 12.40f;
+    sim.rpm           = 0.0f;
+    sim.speedKmh      = 0.0f;
+    sim.pedalPct      = 0.0f;
+    sim.timingAdvDeg  = 0.0f;
+    sim.neutralOn     = true;
+    baselineVolts     = 12.40f;
+  } else if (preset == "keyon") {
+    baselineVolts     = 12.50f;
+    sim.engineRunning = false;
+    sim.keyInIgnition = true;
+    sim.obdSignal     = true;
+    sim.volts         = 11.80f;
+    sim.rpm           = 0.0f;
+    sim.speedKmh      = 0.0f;
+    sim.pedalPct      = 0.0f;
+    sim.timingAdvDeg  = 0.0f;
+  } else if (preset == "idle") {
+    sim.engineRunning = true;
+    sim.keyInIgnition = true;
+    sim.obdSignal     = true;
+    sim.volts         = 14.20f;
+    sim.neutralOn     = true;
+    sim.rpm           = 750.0f;
+    sim.speedKmh      = 0.0f;
+    sim.pedalPct      = 5.0f;
+    sim.timingAdvDeg  = 14.0f;
+  } else if (preset == "cruise") {
+    sim.engineRunning = true;
+    sim.keyInIgnition = true;
+    sim.obdSignal     = true;
+    sim.volts         = 14.30f;
+    sim.neutralOn     = false;
+    sim.rpm           = 1780.0f;
+    sim.speedKmh      = 100.0f;
+    sim.pedalPct      = 28.0f;
+    sim.timingAdvDeg  = 34.0f;
+  } else if (preset == "wot") {
+    sim.engineRunning = true;
+    sim.keyInIgnition = true;
+    sim.obdSignal     = true;
+    sim.volts         = 14.10f;
+    sim.neutralOn     = false;
+    sim.rpm           = 4350.0f;
+    sim.speedKmh      = 135.0f;
+    sim.pedalPct      = 95.0f;
+    sim.timingAdvDeg  = 19.0f;
+  }
+  LOGF("SIM", "Applied preset: %s", preset.c_str());
+}
+
+==> Storage.cpp <==
+#include "Storage.h"
+#include "ObdBle.h"
+
+DeckConfig         cfg;
+Preferences        prefs;
+uint32_t           bootCount = 0;
+esp_reset_reason_t bootResetReason = ESP_RST_UNKNOWN;
+
+void loadDefaultConfig() {
+  strlcpy(cfg.wifiSsid, DEFAULT_WIFI_SSID, sizeof(cfg.wifiSsid));
+  strlcpy(cfg.wifiPass, DEFAULT_WIFI_PASS, sizeof(cfg.wifiPass));
+  cfg.voltScale        = DEFAULT_VOLT_SCALE;
+  cfg.voltOffset       = DEFAULT_VOLT_OFFSET;
+  cfg.altOnVolts       = DEFAULT_ALT_ON_VOLTS;
+  cfg.engOffVolts      = DEFAULT_ENG_OFF_VOLTS;
+  cfg.keyDropVolts     = DEFAULT_KEY_DROP_VOLTS;
+  cfg.ldrThreshold     = DEFAULT_LDR_THRESHOLD;
+  cfg.ldrHighIsBright  = DEFAULT_LDR_HIGH_BRIGHT;
+  cfg.relayActiveHigh  = DEFAULT_RELAY_ACT_HIGH;
+  cfg.doorActiveLow    = DEFAULT_DOOR_ACT_LOW;
+  cfg.neutralActiveLow = DEFAULT_NEUT_ACT_LOW;
+  cfg.blinkerActiveHigh= DEFAULT_BLINK_ACT_HIGH;
+  cfg.lockActiveHigh   = DEFAULT_LOCK_ACT_HIGH;
+  cfg.debounceMs       = DEFAULT_DEBOUNCE_MS;
+  cfg.dfVolume         = DEFAULT_DF_VOLUME;
+  cfg.doorFolder       = DEFAULT_DOOR_FOLDER;
+  cfg.doorTrack        = DEFAULT_DOOR_TRACK;
+  cfg.doorTrackMs      = DEFAULT_DOOR_DUR_MS;
+  cfg.blinkFolder      = DEFAULT_BLINK_FOLDER;
+  cfg.blinkTrack       = DEFAULT_BLINK_TRACK;
+  cfg.blinkTrackMs     = DEFAULT_BLINK_DUR_MS;
+  cfg.blinkLoudClicks  = DEFAULT_BLINK_LOUD_CLICKS;
+  cfg.blinkFadeClicks  = DEFAULT_BLINK_FADE_CLICKS;
+  cfg.blinkQuietVol    = DEFAULT_BLINK_QUIET_VOL;
+  cfg.blinkResetMs     = DEFAULT_BLINK_RESET_MS;
+  strlcpy(cfg.msgMorning, DEFAULT_MSG_MORNING, sizeof(cfg.msgMorning));
+  strlcpy(cfg.msgEvening, DEFAULT_MSG_EVENING, sizeof(cfg.msgEvening));
+  cfg.greetAnim        = DEFAULT_GREET_ANIM;
+  cfg.greetHoldMs      = DEFAULT_GREET_HOLD_MS;
+  cfg.lcdIdleMs        = DEFAULT_LCD_IDLE_MS;
+  cfg.sleepIdleMs      = DEFAULT_SLEEP_IDLE_MS;
+  cfg.enableLightSleep = DEFAULT_ENABLE_LSLEEP;
+  cfg.secLedIntMs      = DEFAULT_SEC_LED_INT_MS;
+  cfg.secLedOnMs       = DEFAULT_SEC_LED_ON_MS;
+  strlcpy(cfg.splash1, DEFAULT_SPLASH_LINE1, sizeof(cfg.splash1));
+  strlcpy(cfg.splash2, DEFAULT_SPLASH_LINE2, sizeof(cfg.splash2));
+  cfg.splashMs         = DEFAULT_SPLASH_MS;
+  cfg.prochargerMode   = DEFAULT_PROCHARGER_ON;
+  cfg.hpMafFactor      = DEFAULT_HP_MAF_MULT;
+  cfg.lockPulses       = DEFAULT_LOCK_PULSES;
+  cfg.lockWindowMs     = DEFAULT_LOCK_WINDOW_MS;
+  cfg.ignPreCrankMs    = DEFAULT_IGN_PRECRANK_MS;
+  cfg.maxCrankMs       = DEFAULT_MAX_CRANK_MS;
+  cfg.remoteRunMs      = DEFAULT_REMOTE_RUN_MS;
+  cfg.rsBlockVolts     = DEFAULT_RS_BLOCK_VOLTS;
+  cfg.rsLowVoltCut     = DEFAULT_RS_LOW_VOLT_CUT;
+  cfg.rsMaxSpeedKmh    = DEFAULT_RS_MAX_SPEED_KMH;
+  strlcpy(cfg.bleName, DEFAULT_BLE_NAME, sizeof(cfg.bleName));
+  strlcpy(cfg.obdProto, DEFAULT_OBD_PROTO, sizeof(cfg.obdProto));
+  cfg.tankLiters       = DEFAULT_TANK_LITERS;
+  cfg.econWindowKm     = DEFAULT_ECON_WINDOW_KM;
+  cfg.diffRatio        = DEFAULT_DIFF_RATIO;
+  cfg.tireCircM        = DEFAULT_TIRE_CIRC_M;
+  cfg.gearRatios[0]    = DEFAULT_GEAR_0;
+  cfg.gearRatios[1]    = DEFAULT_GEAR_1;
+  cfg.gearRatios[2]    = DEFAULT_GEAR_2;
+  cfg.gearRatios[3]    = DEFAULT_GEAR_3;
+  cfg.gearRatios[4]    = DEFAULT_GEAR_4;
+  cfg.gearRatios[5]    = DEFAULT_GEAR_5;
+  cfg.optRpmMin        = DEFAULT_OPT_RPM_MIN;
+  cfg.optRpmMax        = DEFAULT_OPT_RPM_MAX;
+}
+
+void saveConfig() {
+  prefs.begin("infodeck", false);
+  prefs.putBytes("cfg", &cfg, sizeof(DeckConfig));
+  prefs.putUInt("ver", CONFIG_NVS_VERSION);
+  prefs.end();
+  LOGF("NVS", "Config saved (%u bytes)", (unsigned)sizeof(DeckConfig));
+}
+
+void loadConfig() {
+  loadDefaultConfig();
+  prefs.begin("infodeck", false);
+  bootCount = prefs.getUInt("bootCnt", 0) + 1;
+  prefs.putUInt("bootCnt", bootCount);
+  uint32_t ver = prefs.getUInt("ver", 0);
+  if (ver == CONFIG_NVS_VERSION && prefs.getBytesLength("cfg") == sizeof(DeckConfig)) {
+    prefs.getBytes("cfg", &cfg, sizeof(DeckConfig));
+    LOGF("NVS", "Loaded saved config (ver=%u, boot#%u)", ver, bootCount);
+  } else {
+    LOGF("NVS", "Using default config (ver=%u, boot#%u)", ver, bootCount);
+  }
+  obd.avgL100 = prefs.getFloat("avgL100", 16.5f);
+  prefs.end();
+}
+
+void saveAvgEconomy(float avgL100) {
+  prefs.begin("infodeck", false);
+  prefs.putFloat("avgL100", avgL100);
+  prefs.end();
+}
+
+const char* resetReasonShort(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:   return "POWERON";
+    case ESP_RST_EXT:       return "EXT_RST";
+    case ESP_RST_SW:        return "SW_RST";
+    case ESP_RST_PANIC:     return "PANIC";
+    case ESP_RST_INT_WDT:   return "INT_WDT";
+    case ESP_RST_TASK_WDT:  return "TASK_WDT";
+    case ESP_RST_WDT:       return "WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT!";
+    case ESP_RST_SDIO:      return "SDIO";
+    default:                return "UNKNOWN";
+  }
+}
+==> WebPortal.cpp <==
+#include "WebPortal.h"
+#include "WebUI.h"
+#include "Config.h"
+#include "Storage.h"
+#include "Hardware.h"
+#include "Display.h"
+#include "ObdBle.h"
+#include "RemoteStart.h"
+#include "PowerModes.h"
+#include "SimMode.h"
+
+WebServer server(80);
+
+static String buildSimJson() {
+  char j[460];
+  snprintf(j, sizeof(j),
+    "{\"enabled\":%s,\"engineRunning\":%s,\"keyInIgnition\":%s,\"autoFireOnCrank\":%s,"
+    "\"volts\":%.2f,\"neutralOn\":%s,\"doorOpen\":%s,\"blinkerOn\":%s,"
+    "\"ldrRaw\":%d,\"obdConnected\":%s,\"obdSignal\":%s,\"rpm\":%.0f,\"speedKmh\":%.0f,"
+    "\"pedalPct\":%.0f,\"fuelPct\":%.0f,\"timingAdvDeg\":%.0f,"
+    "\"perfMode\":%s,\"screenOverride\":%u}",
+    sim.enabled ? "true" : "false",
+    sim.engineRunning ? "true" : "false",
+    sim.keyInIgnition ? "true" : "false",
+    sim.autoFireOnCrank ? "true" : "false",
+    sim.volts,
+    sim.neutralOn ? "true" : "false",
+    sim.doorOpen ? "true" : "false",
+    sim.blinkerOn ? "true" : "false",
+    sim.ldrRaw,
+    sim.obdConnected ? "true" : "false",
+    sim.obdSignal ? "true" : "false",
+    sim.rpm, sim.speedKmh, sim.pedalPct, sim.fuelPct, sim.timingAdvDeg,
+    sim.perfMode ? "true" : "false",
+    (unsigned)sim.screenOverride);
+  return String(j);
+}
+
+
+void setupWebRoutes() {
+  server.on("/", HTTP_GET, []() {
+    touchActivity();
+    LOGF("HTTP", "GET / from %s (Heap=%u)", server.client().remoteIP().toString().c_str(), ESP.getFreeHeap());
+    server.send_P(200, "text/html", WEB_HTML);
+  });
+
+  server.on("/api/status", HTTP_GET, []() {
+    touchActivity();
+    char j[640];
+    snprintf(j, sizeof(j),
+      "{\"mode\":\"%s\",\"sim\":%s,\"boot\":%lu,\"rst\":\"%s\",\"volts\":%.2f,\"rawMv\":%d,\"ldr\":%d,\"day\":%s,"
+      "\"neutral\":%s,\"door\":%s,\"blink\":%s,\"lock\":%s,\"obdSig\":%s,"
+      "\"rly1\":%s,\"rly2\":%s,\"gear\":\"%c\",\"rpm\":%.0f,\"speed\":%.0f,"
+      "\"avgL100\":%.1f,\"kmLeft\":%.0f,\"heap\":%u}",
+      modeToStr(sysMode), sim.enabled ? "true" : "false",
+      (unsigned long)bootCount, resetReasonShort(bootResetReason),
+      battVolts, rawVoltMv, cachedLdrRaw,
+      cachedIsDay ? "true" : "false",
+      inNeutral.stableState ? "true" : "false",
+      inDoor.stableState ? "true" : "false",
+      inBlinker.stableState ? "true" : "false",
+      inLock.stableState ? "true" : "false",
+      obdHasSignal() ? "true" : "false",
+      rlyIgnState ? "true" : "false",
+      rlyStartState ? "true" : "false",
+      obd.gear, obd.rpm, obd.speedKmh,
+      obd.avgL100, obd.kmLeft, ESP.getFreeHeap());
+    server.send(200, "application/json", j);
+  });
+
+  server.on("/api/sim", HTTP_GET, []() {
+    touchActivity();
+    server.send(200, "application/json", buildSimJson());
+  });
+
+  server.on("/api/sim", HTTP_POST, []() {
+    touchActivity();
+
+    if (server.hasArg("enabled")) {
+      bool wantOn = server.arg("enabled").toInt() != 0;
+      if (wantOn && !sim.enabled)       enterTestMode();
+      else if (!wantOn && sim.enabled)  exitTestMode();
+    }
+
+    if (sim.enabled) {
+      if (server.hasArg("preset")) {
+        simApplyPreset(server.arg("preset"));
+      }
+      if (server.hasArg("action")) {
+        String a = server.arg("action");
+        if (a == "lock1") simQueueLockPulses(1);
+        else if (a == "lock3") simQueueLockPulses(cfg.lockPulses);
+      }
+
+      if (server.hasArg("engineRunning"))   sim.engineRunning   = server.arg("engineRunning").toInt() != 0;
+      if (server.hasArg("keyInIgnition"))   sim.keyInIgnition   = server.arg("keyInIgnition").toInt() != 0;
+      if (server.hasArg("autoFireOnCrank")) sim.autoFireOnCrank = server.arg("autoFireOnCrank").toInt() != 0;
+      if (server.hasArg("neutralOn"))       sim.neutralOn       = server.arg("neutralOn").toInt() != 0;
+      if (server.hasArg("doorOpen"))        sim.doorOpen        = server.arg("doorOpen").toInt() != 0;
+      if (server.hasArg("blinkerOn"))       sim.blinkerOn       = server.arg("blinkerOn").toInt() != 0;
+      if (server.hasArg("obdConnected"))    sim.obdConnected    = server.arg("obdConnected").toInt() != 0;
+      if (server.hasArg("obdSignal"))       sim.obdSignal       = server.arg("obdSignal").toInt() != 0;
+
+      if (server.hasArg("perfMode")) {
+        bool newPerf = server.arg("perfMode").toInt() != 0;
+        bool turnedOn = (!sim.perfMode && newPerf);
+        sim.perfMode = newPerf;
+        // Play Performance Mode wave banner when toggled ON while driving
+        if (turnedOn && sysMode == SYS_DRIVING && sim.screenOverride == SIM_SCR_AUTO) {
+          startPerfModeAnimation();
+        }
+      }
+
+      if (server.hasArg("volts"))           sim.volts           = server.arg("volts").toFloat();
+      if (server.hasArg("ldrRaw"))          sim.ldrRaw          = constrain(server.arg("ldrRaw").toInt(), 0, 4095);
+      if (server.hasArg("rpm"))             sim.rpm             = server.arg("rpm").toFloat();
+      if (server.hasArg("speedKmh"))        sim.speedKmh        = server.arg("speedKmh").toFloat();
+      if (server.hasArg("pedalPct"))        sim.pedalPct        = server.arg("pedalPct").toFloat();
+      if (server.hasArg("fuelPct"))         sim.fuelPct         = server.arg("fuelPct").toFloat();
+      if (server.hasArg("timingAdvDeg"))    sim.timingAdvDeg    = server.arg("timingAdvDeg").toFloat();
+
+
+      if (server.hasArg("screenOverride")) {
+        SimScreenMode newScr = (SimScreenMode)constrain(server.arg("screenOverride").toInt(), 0, 8);
+        bool changed = (newScr != sim.screenOverride);
+        sim.screenOverride = newScr;
+        if (changed) {
+          if (newScr == SIM_SCR_GREETING)        startGreeting();
+          else if (newScr == SIM_SCR_SPLASH)     startTurnOnAnimation();
+          else if (newScr == SIM_SCR_PERF_INTRO) startPerfModeAnimation();
+          else if (newScr == SIM_SCR_TURNOFF)    { setLcdBacklight(true); startTurnOffAnimation(); }
+          else                                   cancelLcdAnimation();
+        }
+      }
+
+      readBatteryVoltage();
+      readPhotoresistorSafe(false);
+    }
+
+    server.send(200, "application/json", buildSimJson());
+  });
+
+  server.on("/api/config", HTTP_GET, []() {
+    touchActivity();
+    LOGF("HTTP", "GET /api/config (Heap=%u)", ESP.getFreeHeap());
+    String j;
+    j.reserve(1280);
+    j += "{";
+    j += "\"wifiSsid\":\"" + String(cfg.wifiSsid) + "\",";
+    j += "\"wifiPass\":\"" + String(cfg.wifiPass) + "\",";
+    j += "\"voltScale\":" + String(cfg.voltScale, 3) + ",";
+    j += "\"voltOffset\":" + String(cfg.voltOffset, 3) + ",";
+    j += "\"altOnVolts\":" + String(cfg.altOnVolts, 2) + ",";
+    j += "\"engOffVolts\":" + String(cfg.engOffVolts, 2) + ",";
+    j += "\"keyDropVolts\":" + String(cfg.keyDropVolts, 2) + ",";
+    j += "\"ldrThreshold\":" + String(cfg.ldrThreshold) + ",";
+    j += "\"debounceMs\":" + String(cfg.debounceMs) + ",";
+    j += "\"relayActiveHigh\":" + String(cfg.relayActiveHigh ? 1 : 0) + ",";
+    j += "\"splash1\":\"" + String(cfg.splash1) + "\",";
+    j += "\"splash2\":\"" + String(cfg.splash2) + "\",";
+    j += "\"prochargerMode\":" + String(cfg.prochargerMode ? 1 : 0) + ",";
+    j += "\"greetAnim\":" + String(cfg.greetAnim) + ",";
+    j += "\"msgMorning\":\"" + String(cfg.msgMorning) + "\",";
+    j += "\"msgEvening\":\"" + String(cfg.msgEvening) + "\",";
+    j += "\"dfVolume\":" + String(cfg.dfVolume) + ",";
+    j += "\"blinkQuietVol\":" + String(cfg.blinkQuietVol) + ",";
+    j += "\"blinkLoudClicks\":" + String(cfg.blinkLoudClicks) + ",";
+    j += "\"blinkFadeClicks\":" + String(cfg.blinkFadeClicks) + ",";
+    j += "\"doorAudio\":\"" + String(cfg.doorFolder) + "," + String(cfg.doorTrack) + "," + String(cfg.doorTrackMs) + "\",";
+    j += "\"blinkAudio\":\"" + String(cfg.blinkFolder) + "," + String(cfg.blinkTrack) + "," + String(cfg.blinkTrackMs) + "\",";
+    j += "\"lcdIdleMs\":" + String(cfg.lcdIdleMs) + ",";
+    j += "\"lockPulses\":" + String(cfg.lockPulses) + ",";
+    j += "\"lockWindowMs\":" + String(cfg.lockWindowMs) + ",";
+    j += "\"ignPreCrankMs\":" + String(cfg.ignPreCrankMs) + ",";
+    j += "\"maxCrankMs\":" + String(cfg.maxCrankMs) + ",";
+    j += "\"remoteRunMs\":" + String(cfg.remoteRunMs) + ",";
+    j += "\"rsBlockVolts\":" + String(cfg.rsBlockVolts, 2) + ",";
+    j += "\"rsLowVoltCut\":" + String(cfg.rsLowVoltCut, 2) + ",";
+    j += "\"rsMaxSpeedKmh\":" + String(cfg.rsMaxSpeedKmh, 1) + ",";
+    j += "\"sleepIdleMs\":" + String(cfg.sleepIdleMs) + ",";
+    j += "\"bleName\":\"" + String(cfg.bleName) + "\",";
+    j += "\"obdProto\":\"" + String(cfg.obdProto) + "\",";
+    j += "\"tankLiters\":" + String(cfg.tankLiters, 1) + ",";
+    j += "\"econWindowKm\":" + String(cfg.econWindowKm, 1) + ",";
+    j += "\"diffRatio\":" + String(cfg.diffRatio, 2) + ",";
+    j += "\"tireCircM\":" + String(cfg.tireCircM, 2) + ",";
+    j += "\"optRpmMin\":" + String(cfg.optRpmMin) + ",";
+    j += "\"optRpmMax\":" + String(cfg.optRpmMax) + ",";
+    j += "\"enableLightSleep\":" + String(cfg.enableLightSleep ? 1 : 0);
+    j += "}";
+    server.send(200, "application/json", j);
+  });
+
+  server.on("/api/config", HTTP_POST, []() {
+    touchActivity();
+    LOGF("HTTP", "POST /api/config (%d args)", server.args());
+    if (server.hasArg("wifiSsid"))        strlcpy(cfg.wifiSsid, server.arg("wifiSsid").c_str(), sizeof(cfg.wifiSsid));
+    if (server.hasArg("wifiPass") && server.arg("wifiPass").length() >= 8)
+                                          strlcpy(cfg.wifiPass, server.arg("wifiPass").c_str(), sizeof(cfg.wifiPass));
+    if (server.hasArg("voltScale"))       cfg.voltScale = server.arg("voltScale").toFloat();
+    if (server.hasArg("voltOffset"))      cfg.voltOffset = server.arg("voltOffset").toFloat();
+    if (server.hasArg("altOnVolts"))      cfg.altOnVolts = server.arg("altOnVolts").toFloat();
+    if (server.hasArg("engOffVolts"))     cfg.engOffVolts = server.arg("engOffVolts").toFloat();
+    if (server.hasArg("keyDropVolts"))    cfg.keyDropVolts = server.arg("keyDropVolts").toFloat();
+    if (server.hasArg("ldrThreshold"))    cfg.ldrThreshold = server.arg("ldrThreshold").toInt();
+    if (server.hasArg("debounceMs"))      cfg.debounceMs = server.arg("debounceMs").toInt();
+    if (server.hasArg("relayActiveHigh")) cfg.relayActiveHigh = server.arg("relayActiveHigh").toInt() != 0;
+    if (server.hasArg("splash1"))         strlcpy(cfg.splash1, server.arg("splash1").c_str(), sizeof(cfg.splash1));
+    if (server.hasArg("splash2"))         strlcpy(cfg.splash2, server.arg("splash2").c_str(), sizeof(cfg.splash2));
+    if (server.hasArg("prochargerMode")) {
+      bool newPc = server.arg("prochargerMode").toInt() != 0;
+      bool turnedOn = (!cfg.prochargerMode && newPc);
+      cfg.prochargerMode = newPc;
+      if (turnedOn && sysMode == SYS_DRIVING && !sim.enabled) {
+        startPerfModeAnimation();
+      }
+    }
+    if (server.hasArg("greetAnim"))       cfg.greetAnim = server.arg("greetAnim").toInt();
+    if (server.hasArg("msgMorning"))      strlcpy(cfg.msgMorning, server.arg("msgMorning").c_str(), sizeof(cfg.msgMorning));
+    if (server.hasArg("msgEvening"))      strlcpy(cfg.msgEvening, server.arg("msgEvening").c_str(), sizeof(cfg.msgEvening));
+    if (server.hasArg("dfVolume")) {
+      cfg.dfVolume = constrain(server.arg("dfVolume").toInt(), 0, 30);
+      setDfVolume(cfg.dfVolume);
+    }
+    if (server.hasArg("blinkQuietVol"))   cfg.blinkQuietVol   = constrain(server.arg("blinkQuietVol").toInt(), 0, 30);
+    if (server.hasArg("blinkLoudClicks")) cfg.blinkLoudClicks = constrain(server.arg("blinkLoudClicks").toInt(), 1, 30);
+    if (server.hasArg("blinkFadeClicks")) cfg.blinkFadeClicks = constrain(server.arg("blinkFadeClicks").toInt(), 1, 20);
+    if (server.hasArg("doorAudio")) {
+      int f, tr; unsigned long dur;
+      if (sscanf(server.arg("doorAudio").c_str(), "%d,%d,%lu", &f, &tr, &dur) == 3) {
+        cfg.doorFolder = f; cfg.doorTrack = tr; cfg.doorTrackMs = dur;
+      }
+    }
+    if (server.hasArg("blinkAudio")) {
+      int f, tr; unsigned long dur;
+      if (sscanf(server.arg("blinkAudio").c_str(), "%d,%d,%lu", &f, &tr, &dur) == 3) {
+        cfg.blinkFolder = f; cfg.blinkTrack = tr; cfg.blinkTrackMs = dur;
+      }
+    }
+    if (server.hasArg("lcdIdleMs"))       cfg.lcdIdleMs = server.arg("lcdIdleMs").toInt();
+    if (server.hasArg("lockPulses"))      cfg.lockPulses = server.arg("lockPulses").toInt();
+    if (server.hasArg("lockWindowMs"))    cfg.lockWindowMs = server.arg("lockWindowMs").toInt();
+    if (server.hasArg("ignPreCrankMs"))   cfg.ignPreCrankMs = server.arg("ignPreCrankMs").toInt();
+    if (server.hasArg("maxCrankMs"))      cfg.maxCrankMs = server.arg("maxCrankMs").toInt();
+    if (server.hasArg("remoteRunMs"))     cfg.remoteRunMs = server.arg("remoteRunMs").toInt();
+    if (server.hasArg("rsBlockVolts"))    cfg.rsBlockVolts = server.arg("rsBlockVolts").toFloat();
+    if (server.hasArg("rsLowVoltCut"))    cfg.rsLowVoltCut = server.arg("rsLowVoltCut").toFloat();
+    if (server.hasArg("rsMaxSpeedKmh"))   cfg.rsMaxSpeedKmh = server.arg("rsMaxSpeedKmh").toFloat();
+    if (server.hasArg("sleepIdleMs"))     cfg.sleepIdleMs = server.arg("sleepIdleMs").toInt();
+    if (server.hasArg("bleName"))         strlcpy(cfg.bleName, server.arg("bleName").c_str(), sizeof(cfg.bleName));
+    if (server.hasArg("obdProto"))        strlcpy(cfg.obdProto, server.arg("obdProto").c_str(), sizeof(cfg.obdProto));
+    if (server.hasArg("tankLiters"))      cfg.tankLiters = server.arg("tankLiters").toFloat();
+    if (server.hasArg("econWindowKm"))    cfg.econWindowKm = server.arg("econWindowKm").toFloat();
+    if (server.hasArg("diffRatio"))       cfg.diffRatio = server.arg("diffRatio").toFloat();
+    if (server.hasArg("tireCircM"))       cfg.tireCircM = server.arg("tireCircM").toFloat();
+    if (server.hasArg("optRpmMin"))       cfg.optRpmMin = server.arg("optRpmMin").toInt();
+    if (server.hasArg("optRpmMax"))       cfg.optRpmMax = server.arg("optRpmMax").toInt();
+    if (server.hasArg("enableLightSleep"))cfg.enableLightSleep = server.arg("enableLightSleep").toInt() != 0;
+
+    applyPinPolarities();
+    if (sim.enabled) forcePhysicalRelaysOff();
+    saveConfig();
+    server.send(200, "text/plain", "Settings saved to flash! (Reboot to apply new Wi-Fi SSID/Pass)");
+  });
+
+  server.on("/api/test", HTTP_POST, []() {
+    touchActivity();
+    String cmd = server.arg("cmd");
+    LOGF("TEST", "Web command: '%s' (sim=%d)", cmd.c_str(), sim.enabled);
+    if (cmd == "rly1")            setRelay(PIN_RLY_IGN, !rlyIgnState, rlyIgnState);
+    else if (cmd == "rly2_pulse") {
+      setRelay(PIN_RLY_START, true, rlyStartState);
+      delay(400);
+      setRelay(PIN_RLY_START, false, rlyStartState);
+    }
+    else if (cmd == "red_led")    { manualTestOverride = true; setRedLed(!redLedState); }
+    else if (cmd == "green_led")  { manualTestOverride = true; setGreenLed(!greenLedState); }
+    else if (cmd == "buzzer")     startBuzzer(BEEP_STARTUP, 7);
+    else if (cmd == "df_door")    playDfTrack(cfg.doorFolder, cfg.doorTrack, cfg.dfVolume);
+    else if (cmd == "df_blink")   playDfTrack(cfg.blinkFolder, cfg.blinkTrack, cfg.dfVolume);
+    else if (cmd == "df_stop")    { if (dfReady) dfPlayer.stop(); }
+    else if (cmd == "lcd_test")   { cancelLcdAnimation(); setLcdBacklight(true); lcdWriteLine(0, cfg.splash1); lcdWriteLine(1, "LCD TEST OK!"); }
+    else if (cmd == "lcd_bl")     setLcdBacklight(!lcdBacklightOn);
+    else if (cmd == "aux1")       { pinMode(PIN_AUX_1, OUTPUT); digitalWrite(PIN_AUX_1, !digitalRead(PIN_AUX_1)); }
+    else if (cmd == "aux2")       { pinMode(PIN_AUX_2, OUTPUT); digitalWrite(PIN_AUX_2, !digitalRead(PIN_AUX_2)); }
+    else if (cmd == "aux3")       { pinMode(PIN_AUX_3, OUTPUT); digitalWrite(PIN_AUX_3, !digitalRead(PIN_AUX_3)); }
+    else if (cmd == "remote_start")        triggerRemoteStart(false);
+    else if (cmd == "wifi_override_start") triggerRemoteStart(true);
+    else if (cmd == "remote_stop")         abortRemoteStart("WIFI STOP", "IGNITION OFF", false);
+    else if (cmd == "factory_reset") {
+      loadDefaultConfig();
+      saveConfig();
+      applyPinPolarities();
+      if (sim.enabled) forcePhysicalRelaysOff();
+    }
+    server.send(200, "text/plain", "OK: " + cmd);
+  });
+
+  server.onNotFound([]() {
+    LOGF("HTTP", "404 probe: %s", server.uri().c_str());
+    server.send(204, "text/plain", "");
+  });
+}

@@ -26,10 +26,11 @@ bool     cachedIsDay    = true;
 static uint32_t redLedOffMs   = 0;
 static int8_t   currentDfVol  = -1;
 
-DebouncedPin inDoor    = {PIN_DOOR,    true,  false, false, 0};
-DebouncedPin inNeutral = {PIN_N_SENSE, true,  false, false, 0};
-DebouncedPin inBlinker = {PIN_BLINKER, false, false, false, 0};
-DebouncedPin inLock    = {PIN_LOCK,    false, false, false, 0};
+DebouncedPin inDoor      = {PIN_DOOR,       true,  false, false, 0};
+DebouncedPin inNeutral   = {PIN_N_SENSE,    true,  false, false, 0};
+DebouncedPin inParkBrake = {PIN_PARK_BRAKE, true,  false, false, 0};
+DebouncedPin inBlinker   = {PIN_BLINKER,    false, false, false, 0};
+DebouncedPin inLock      = {PIN_LOCK,       false, false, false, 0};
 
 static const BeepStep* curBeepSeq     = nullptr;
 static uint8_t         curBeepLen     = 0;
@@ -59,21 +60,45 @@ void scanI2CBus() {
 }
 
 void applyPinPolarities() {
-  inDoor.activeLow    = cfg.doorActiveLow;
-  inNeutral.activeLow = cfg.neutralActiveLow;
-  inBlinker.activeLow = !cfg.blinkerActiveHigh;
-  inLock.activeLow    = !cfg.lockActiveHigh;
+  inDoor.activeLow      = cfg.doorActiveLow;
+  inNeutral.activeLow   = cfg.neutralActiveLow;
+  inParkBrake.activeLow = cfg.parkBrakeActiveLow;
+  inBlinker.activeLow   = !cfg.blinkerActiveHigh;
+  inLock.activeLow      = !cfg.lockActiveHigh;
 
-  pinMode(PIN_DOOR,    cfg.doorActiveLow     ? INPUT_PULLUP : INPUT_PULLDOWN);
-  pinMode(PIN_N_SENSE, cfg.neutralActiveLow  ? INPUT_PULLUP : INPUT_PULLDOWN);
-  pinMode(PIN_BLINKER, cfg.blinkerActiveHigh ? INPUT_PULLDOWN : INPUT_PULLUP);
-  pinMode(PIN_LOCK,    INPUT_PULLDOWN);
+  pinMode(PIN_DOOR,       cfg.doorActiveLow      ? INPUT_PULLUP : INPUT_PULLDOWN);
+  pinMode(PIN_N_SENSE,    cfg.neutralActiveLow   ? INPUT_PULLUP : INPUT_PULLDOWN);
+  pinMode(PIN_PARK_BRAKE, cfg.parkBrakeActiveLow ? INPUT_PULLUP : INPUT_PULLDOWN);
+  pinMode(PIN_BLINKER,    cfg.blinkerActiveHigh  ? INPUT_PULLDOWN : INPUT_PULLUP);
+  pinMode(PIN_LOCK,       cfg.lockActiveHigh     ? INPUT_PULLDOWN : INPUT_PULLUP);
+}
+
+// Pre-loads OFF logic level BEFORE setting OUTPUT so active-LOW relays never click at boot
+void initRelayPinsSafe() {
+  int offLevel = cfg.relayActiveHigh ? LOW : HIGH;
+  digitalWrite(PIN_RLY_IGN,   offLevel);
+  digitalWrite(PIN_RLY_START, offLevel);
+  pinMode(PIN_RLY_IGN,   OUTPUT);
+  pinMode(PIN_RLY_START, OUTPUT);
+  digitalWrite(PIN_RLY_IGN,   offLevel);
+  digitalWrite(PIN_RLY_START, offLevel);
+  rlyIgnState   = false;
+  rlyStartState = false;
 }
 
 void forcePhysicalRelaysOff() {
   int offLevel = cfg.relayActiveHigh ? LOW : HIGH;
   digitalWrite(PIN_RLY_IGN,   offLevel);
   digitalWrite(PIN_RLY_START, offLevel);
+}
+
+void syncPhysicalRelays() {
+  if (sim.enabled) {
+    forcePhysicalRelaysOff();
+    return;
+  }
+  digitalWrite(PIN_RLY_IGN,   (rlyIgnState   == cfg.relayActiveHigh) ? HIGH : LOW);
+  digitalWrite(PIN_RLY_START, (rlyStartState == cfg.relayActiveHigh) ? HIGH : LOW);
 }
 
 void setRelay(uint8_t pin, bool on, bool &stateVar) {
@@ -87,11 +112,14 @@ void setRelay(uint8_t pin, bool on, bool &stateVar) {
     return;
   }
 
+  int pinLevel = (on == cfg.relayActiveHigh) ? HIGH : LOW;
   if (stateVar != on) {
-    LOGF("RELAY", "Pin GPIO %d (%s) -> %s", pin, (pin == PIN_RLY_IGN) ? "RLY1_IGN" : "RLY2_START", on ? "ON" : "OFF");
+    LOGF("RELAY", "GPIO %d (%s) -> %s (level=%s, actHigh=%d)",
+         pin, (pin == PIN_RLY_IGN) ? "RLY1_IGN" : "RLY2_START",
+         on ? "ON" : "OFF", pinLevel == HIGH ? "HIGH" : "LOW", cfg.relayActiveHigh);
   }
   stateVar = on;
-  digitalWrite(pin, (on == cfg.relayActiveHigh) ? HIGH : LOW);
+  digitalWrite(pin, pinLevel);
 }
 
 void setRedLed(bool on) {
@@ -192,7 +220,7 @@ int readPhotoresistorSafe(bool forceLedOff) {
 }
 
 bool isDaylight() {
-  readPhotoresistorSafe(true); // Guarantees Red LED is OFF & settled before greeting
+  readPhotoresistorSafe(true);
   return cachedIsDay;
 }
 
@@ -212,14 +240,15 @@ float readBatteryVoltage() {
   return battVolts;
 }
 
-bool updateDebounced(DebouncedPin &d) {
+bool updateDebounced(DebouncedPin &d, uint16_t overrideDebounceMs) {
+  uint16_t dbMs = (overrideDebounceMs > 0) ? overrideDebounceMs : cfg.debounceMs;
   bool raw = digitalRead(d.pin);
   if (d.activeLow) raw = !raw;
   if (raw != d.lastRaw) {
     d.lastRaw = raw;
     d.lastChangeMs = millis();
   }
-  if (hasElapsed(d.lastChangeMs, cfg.debounceMs)) {
+  if (hasElapsed(d.lastChangeMs, dbMs)) {
     d.stableState = raw;
   }
   return d.stableState;
@@ -230,10 +259,9 @@ void setDfVolume(uint8_t vol) {
   if (!dfReady || currentDfVol == (int8_t)vol) return;
   dfPlayer.volume(vol);
   currentDfVol = (int8_t)vol;
-  delay(25); // Give DFPlayer UART parser brief breathing room before playFolder()
+  delay(25);
 }
 
-// Plays folder/track at `volumeOverride` (or full `cfg.dfVolume` when omitted)
 void playDfTrack(uint8_t folder, uint8_t track, int8_t volumeOverride) {
   uint8_t targetVol = (volumeOverride >= 0) ? (uint8_t)constrain(volumeOverride, 0, 30) : cfg.dfVolume;
   LOGF("AUDIO", "Play folder=%u track=%u vol=%u (dfReady=%d)", folder, track, targetVol, dfReady);

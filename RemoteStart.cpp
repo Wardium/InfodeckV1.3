@@ -41,8 +41,9 @@ void abortRemoteStart(const char* line1, const char* line2, bool faultTone) {
 
 void triggerRemoteStart(bool keylessWifiMode) {
   touchActivity();
-  LOGF("RSTART", "Triggered (keylessWifi=%d, sim=%d, currentMode=%s)",
-       keylessWifiMode, sim.enabled, modeToStr(sysMode));
+  LOGF("RSTART", "Triggered (keylessWifi=%d, sim=%d, currentMode=%s, neut=%d, parkBrk=%d)",
+       keylessWifiMode, sim.enabled, modeToStr(sysMode),
+       inNeutral.stableState, inParkBrake.stableState);
 
   // If remote start is already running/cranking, toggle it OFF
   if (sysMode == SYS_REMOTE_START && rsStage != RS_FAULT_SHOW) {
@@ -57,23 +58,30 @@ void triggerRemoteStart(bool keylessWifiMode) {
     return;
   }
 
-  // Interlock 2: Transmission MUST be in Neutral
+  // Interlock 2: Transmission MUST be in Neutral (GPIO 4 grounded)
   if (!inNeutral.stableState) {
     sysMode = SYS_REMOTE_START;
     abortRemoteStart("START ABORTED!", "NOT IN NEUTRAL", true);
     return;
   }
 
-  // Interlock 3: Refuse if battery voltage is already >= 14.0V (alternator already charging)
+  // Interlock 3: Parking Brake MUST be engaged (GPIO 9 / PIN 1 grounded)
+  if (cfg.rsRequireParkBrake && !inParkBrake.stableState) {
+    sysMode = SYS_REMOTE_START;
+    abortRemoteStart("START ABORTED!", "NO PARK BRAKE!", true);
+    return;
+  }
+
+  // Interlock 4: Refuse if battery voltage is already >= rsBlockVolts (alternator charging)
   float vNow = readBatteryVoltage();
   if (vNow >= cfg.rsBlockVolts) {
     LOGF("RSTART", "Blocked: voltage %.2fV >= %.2fV", vNow, cfg.rsBlockVolts);
     sysMode = SYS_REMOTE_START;
-    abortRemoteStart("START ABORTED!", "VOLT >= 14.0V!", true);
+    abortRemoteStart("START ABORTED!", "VOLT TOO HIGH!", true);
     return;
   }
 
-  // Interlock 4: Refuse if OBD-II already has any live ECU signal
+  // Interlock 5: Refuse if OBD-II already has any live ECU signal
   if (obdHasSignal()) {
     LOGF("RSTART", "Blocked: OBD-II signal already present");
     sysMode = SYS_REMOTE_START;
@@ -102,7 +110,6 @@ void updateRemoteStart() {
     setGreenLed(!greenLedState);
   }
 
-  // Poll OBD while waiting/running (live BLE in non-Wi-Fi RS_RUNNING, or simulated in Test Mode)
   if (rsStage == RS_RUNNING || sim.enabled) {
     updateObdBle();
   }
@@ -114,9 +121,12 @@ void updateRemoteStart() {
     return;
   }
 
-  // Safety Interlock B: Shifter pulled out of Neutral -> cut relays (check for Key Takeover)
-  if (rsStage != RS_FAULT_SHOW && !inNeutral.stableState) {
-    LOGF("RSTART", "NEUTRAL LOST! Cutting ignition relay immediately.");
+  // Safety Interlock B: Neutral lost OR Parking Brake released -> cut relays & check Key Takeover
+  bool neutralLost   = !inNeutral.stableState;
+  bool parkBrakeLost = cfg.rsRequireParkBrake && !inParkBrake.stableState;
+  if (rsStage != RS_FAULT_SHOW && (neutralLost || parkBrakeLost)) {
+    LOGF("RSTART", "%s! Cutting ignition relay immediately.",
+         neutralLost ? "NEUTRAL LOST" : "PARK BRAKE RELEASED");
     setRelay(PIN_RLY_START, false, rlyStartState);
     setRelay(PIN_RLY_IGN, false, rlyIgnState);
     setGreenLed(false);
@@ -135,7 +145,7 @@ void updateRemoteStart() {
       enterDrivingMode();
       return;
     }
-    abortRemoteStart("NEUTRAL LOST!", "IGNITION CUT", true);
+    abortRemoteStart(neutralLost ? "NEUTRAL LOST!" : "PARK BRAKE OFF!", "IGNITION CUT", true);
     return;
   }
 
@@ -172,9 +182,8 @@ void updateRemoteStart() {
         lcdWriteLine(0, wifiKeylessOverride ? "KEYLESS RUNNING" : "REMOTE RUNNING");
         lcdWriteLine(1, "ENGINE STARTED!");
 
-        // Enable BLE OBD monitoring during lock-triggered remote start so speed is watched live
         if (!wifiKeylessOverride && !sim.enabled) {
-          stopWifiPortal();
+          stopWifiPortal(false);
           bleInitStack();
         }
         return;
@@ -186,12 +195,12 @@ void updateRemoteStart() {
     }
 
     case RS_RUNNING: {
-      // Safety Interlock C: Voltage dips below 10.0V while engine should be running -> Fault Kill
+      // Safety Interlock C: Voltage dips below low cutoff while engine should be running -> Kill
       if (battVolts < cfg.rsLowVoltCut) {
         if (rsLowVoltStartMs == 0) rsLowVoltStartMs = millis();
         if (hasElapsed(rsLowVoltStartMs, 250)) {
           LOGF("RSTART", "CRITICAL LOW VOLT (%.2fV < %.2fV) -> KILLING TRUCK!", battVolts, cfg.rsLowVoltCut);
-          abortRemoteStart("LOW VOLT <10V!", "ENGINE STOPPED", true);
+          abortRemoteStart("LOW VOLT CUT!", "ENGINE STOPPED", true);
           return;
         }
       } else {
@@ -213,7 +222,7 @@ void updateRemoteStart() {
         lcdWriteLine(1, buf);
       }
       if (!wifiKeylessOverride && hasElapsed(rsRunStartMs, cfg.remoteRunMs)) {
-        abortRemoteStart("REMOTE START", "5 MIN TIMEOUT", false);
+        abortRemoteStart("REMOTE START", "RUN TIMEOUT", false);
       }
       break;
     }

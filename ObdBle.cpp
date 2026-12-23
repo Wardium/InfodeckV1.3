@@ -73,9 +73,11 @@ class BleClientCB : public BLEClientCallbacks {
   }
   void onDisconnect(BLEClient* pclient) {
     (void)pclient;
-    obd.bleConnected = false;
-    obd.elmInitialized = false;
-    obdWaitingResp = false;
+    obd.bleConnected       = false;
+    obd.elmInitialized     = false;
+    obd.updateHz           = 0.0f;
+    obd.lastRespIntervalMs = 0;
+    obdWaitingResp         = false;
     LOGF("BLE", "Disconnected from OBD-II adapter");
   }
 };
@@ -97,11 +99,14 @@ void bleStopAndFree() {
     LOGF("BLE", "Disconnecting BLE client...");
     pBleClient->disconnect();
   }
-  obd.bleConnected = false;
-  obd.elmInitialized = false;
-  obd.lastUpdateMs = 0;
-  bleDoConnect = false;
-  bleScanning = false;
+  obd.bleConnected       = false;
+  obd.elmInitialized     = false;
+  obd.lastUpdateMs       = 0;
+  obd.updateHz           = 0.0f;
+  obd.lastRespIntervalMs = 0;
+  bleDoConnect           = false;
+  bleScanning            = false;
+  obdWaitingResp         = false;
 }
 
 bool obdHasSignal() {
@@ -109,6 +114,10 @@ bool obdHasSignal() {
     return sim.obdSignal || (sim.obdConnected && (sim.rpm > 10.0f || sim.speedKmh > 0.5f));
   }
   return obd.bleConnected && obd.lastUpdateMs != 0 && !hasElapsed(obd.lastUpdateMs, 4000);
+}
+
+bool isBleBusyForWifiScan() {
+  return bleScanning || bleDoConnect || obdWaitingResp;
 }
 
 static bool bleConnectToVlink() {
@@ -146,21 +155,21 @@ static bool bleConnectToVlink() {
     pBleRxChar->registerForNotify(bleNotifyCallback);
   }
 
-  obd.bleConnected = true;
+  obd.bleConnected   = true;
   obd.elmInitialized = false;
-  obdInitStep = 0;
-  obdWaitingResp = false;
+  obdInitStep        = 0;
+  obdWaitingResp     = false;
   return true;
 }
 
 static void obdSendCmd(const String &cmd) {
   if (!obd.bleConnected || !pBleTxChar) return;
-  bleRxBuffer = "";
+  bleRxBuffer  = "";
   bleRespReady = false;
-  String full = cmd + "\r";
+  String full  = cmd + "\r";
   pBleTxChar->writeValue((uint8_t*)full.c_str(), full.length(), false);
   obdWaitingResp = true;
-  obdCmdSentMs = millis();
+  obdCmdSentMs   = millis();
 }
 
 static int parseHexByte(const String &s, int idx) {
@@ -181,7 +190,18 @@ static void parseObdResponse(const String &raw) {
   int B   = parseHexByte(s, pos + 6);
   if (pid < 0 || A < 0) return;
 
-  obd.lastUpdateMs = millis();
+  uint32_t now = millis();
+  if (obd.lastUpdateMs != 0) {
+    uint32_t dt = now - obd.lastUpdateMs;
+    if (dt > 0 && dt < 10000) {
+      obd.lastRespIntervalMs = dt;
+      float instHz = 1000.0f / (float)dt;
+      obd.updateHz = (obd.updateHz <= 0.01f) ? instHz : (obd.updateHz * 0.7f + instHz * 0.3f);
+    }
+  }
+  obd.lastUpdateMs = now;
+  obd.respCount++;
+
   switch (pid) {
     case 0x0C: if (B >= 0) obd.rpm = ((A * 256.0f) + B) / 4.0f; break;      // Engine RPM
     case 0x0D: obd.speedKmh = (float)A; break;                              // Speed (km/h)
@@ -195,7 +215,11 @@ static void parseObdResponse(const String &raw) {
 static void applySimulatedObd() {
   obd.bleConnected   = sim.obdConnected;
   obd.elmInitialized = sim.obdConnected;
-  if (!sim.obdConnected) return;
+  if (!sim.obdConnected) {
+    obd.updateHz           = 0.0f;
+    obd.lastRespIntervalMs = 0;
+    return;
+  }
 
   obd.rpm          = sim.engineRunning ? sim.rpm : 0.0f;
   obd.speedKmh     = sim.speedKmh;
@@ -204,7 +228,13 @@ static void applySimulatedObd() {
   obd.timingAdvDeg = sim.engineRunning ? sim.timingAdvDeg : 0.0f;
   obd.mafGs        = sim.engineRunning ? (4.0f + (obd.rpm / 1000.0f) * (3.5f + 0.55f * sim.pedalPct)) : 0.0f;
   if (sim.obdSignal || obd.rpm > 10.0f || obd.speedKmh > 0.5f) {
-    obd.lastUpdateMs = millis();
+    obd.lastUpdateMs       = millis();
+    uint16_t pollMs        = max((uint16_t)40, cfg.obdPollMs);
+    obd.lastRespIntervalMs = pollMs;
+    obd.updateHz           = 1000.0f / (float)pollMs;
+  } else {
+    obd.updateHz           = 0.0f;
+    obd.lastRespIntervalMs = 0;
   }
 }
 
@@ -217,22 +247,32 @@ void updateFuelAndGear() {
   // Live estimated flywheel HP from MAF airflow
   obd.estHp = max(0.0f, obd.mafGs * cfg.hpMafFactor);
 
-  if (inNeutral.stableState || obd.speedKmh < 3.0f || obd.rpm < 400.0f) {
+  // Live RPM per km/h ratio for dialing in per-gear ranges
+  obd.rpmPerKmh = (obd.speedKmh >= 1.0f) ? (obd.rpm / obd.speedKmh) : 0.0f;
+
+  if (inNeutral.stableState || obd.speedKmh < cfg.gearMinSpeedKmh || obd.rpm < (float)cfg.gearMinRpm) {
     obd.gear = 'N';
   } else {
-    float measuredRatio = (obd.rpm * cfg.tireCircM * 60.0f) / (obd.speedKmh * 1000.0f * cfg.diffRatio);
     const char labels[6] = {'L', '1', '2', '3', '4', '5'};
-    int bestIdx = -1;
-    float bestErr = 999.0f;
+    int   bestIdx  = -1;
+    float bestDist = 999999.0f;
     for (int i = 0; i < 6; i++) {
-      float err = fabsf(measuredRatio - cfg.gearRatios[i]) / cfg.gearRatios[i];
-      if (err < bestErr) { bestErr = err; bestIdx = i; }
+      float lo = cfg.gearRpmSpdMin[i];
+      float hi = cfg.gearRpmSpdMax[i];
+      if (hi > lo && obd.rpmPerKmh >= lo && obd.rpmPerKmh <= hi) {
+        float mid  = (lo + hi) * 0.5f;
+        float dist = fabsf(obd.rpmPerKmh - mid);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx  = i;
+        }
+      }
     }
-    obd.gear = (bestIdx >= 0 && bestErr < 0.18f) ? labels[bestIdx] : '-';
+    obd.gear = (bestIdx >= 0) ? labels[bestIdx] : '-';
   }
 
   if (dtSec > 0.0f && dtSec < 5.0f && obd.mafGs > 0.5f) {
-    float fuelL = (obd.mafGs / 10951.5f) * dtSec;
+    float fuelL  = (obd.mafGs / 10951.5f) * dtSec;
     float distKm = (obd.speedKmh / 3600.0f) * dtSec;
     if (obd.speedKmh > 5.0f && distKm > 0.0f) {
       obd.instL100 = constrain((fuelL / distKm) * 100.0f, 3.0f, 99.9f);
@@ -278,16 +318,23 @@ void updateObdBle() {
     return;
   }
 
+  // Only pause BLE when the SoftAP WebPortal is active (STA ProCharger scan coexists with BLE!)
   if (wifiActive) return;
 
+  // Decay update rate display if no responses arrived recently
+  if (obd.lastUpdateMs != 0 && hasElapsed(obd.lastUpdateMs, 3000)) {
+    obd.updateHz = 0.0f;
+  }
+
   if (bleDoConnect) {
+    if (pcScanRunning) return; // Let brief async Wi-Fi scan finish before GATT connect
     bleDoConnect = false;
     bleConnectToVlink();
     return;
   }
 
   if (!obd.bleConnected) {
-    if (!bleScanning && hasElapsed(lastBleAttemptMs, 6000)) {
+    if (!bleScanning && !pcScanRunning && hasElapsed(lastBleAttemptMs, 6000)) {
       lastBleAttemptMs = millis();
       bleScanning = true;
       LOGF("BLE", "Scanning for '%s' (2s)...", cfg.bleName);
@@ -295,6 +342,7 @@ void updateObdBle() {
       scan->setAdvertisedDeviceCallbacks(&bleScanCallbackObj, false);
       scan->setActiveScan(true);
       scan->start(2, false);
+      scan->clearResults();
       bleScanning = false;
     }
     return;
@@ -316,6 +364,9 @@ void updateObdBle() {
     return;
   }
 
+  // Pause starting a new GATT command during the ~750ms ProCharger Wi-Fi scan (keeps BLE link alive!)
+  if (pcScanRunning) return;
+
   if (!obd.elmInitialized) {
     const char* initCmds[] = {"ATZ", "ATE0", "ATL0", "ATS0", "ATH0", cfg.obdProto};
     if (obdInitStep < 6) {
@@ -328,10 +379,13 @@ void updateObdBle() {
     return;
   }
 
-  if (hasElapsed(lastObdPollMs, 180)) {
+  uint16_t pollMs = constrain(cfg.obdPollMs, (uint16_t)40, (uint16_t)2000);
+  if (hasElapsed(lastObdPollMs, pollMs)) {
     lastObdPollMs = millis();
-    if (cfg.prochargerMode) {
-      // Performance (VCT) Mode: RPM, Speed, Ignition Timing Advance, Engine Load, MAF (for HP)
+    if (cfg.liveTestMode) {
+      const char* pids[] = {"010C", "010D", "0110", "010E", "0104", "012F"};
+      obdSendCmd(pids[obdPollStep % 6]);
+    } else if (isProchargerActive()) {
       const char* pids[] = {"010C", "010D", "010E", "0104", "0110"};
       obdSendCmd(pids[obdPollStep % 5]);
     } else {

@@ -15,7 +15,16 @@ bool              wifiActive       = false;
 volatile uint32_t lastActivityMs   = 0;
 volatile uint32_t wifiGraceUntilMs = 0;
 
-static bool wifiEventsAttached = false;
+bool     pcWifiFound   = false;
+int      pcWifiRssi    = -100;
+bool     pcScanRunning = false;
+uint32_t pcLastScanMs  = 0;
+uint32_t pcScanCount   = 0;
+
+static bool     wifiEventsAttached = false;
+static uint32_t pcScanStartMs      = 0;
+static uint8_t  pcMissStreak       = 0;
+static bool     pcManualScanReq    = false;
 
 const char* modeToStr(SystemMode m) {
   switch (m) {
@@ -35,6 +44,11 @@ bool inWifiConnectGrace() {
   return (int32_t)(wifiGraceUntilMs - millis()) > 0;
 }
 
+bool isProchargerActive() {
+  if (sim.enabled) return sim.perfMode || (cfg.pcAutoDetect && sim.pcFound);
+  return cfg.prochargerMode || (cfg.pcAutoDetect && pcWifiFound);
+}
+
 static void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   switch (event) {
     case ARDUINO_EVENT_WIFI_AP_START:
@@ -47,11 +61,11 @@ static void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
     case ARDUINO_EVENT_WIFI_AP_STACONNECTED:
       touchActivity();
       wifiGraceUntilMs = millis() + WIFI_CONNECT_GRACE_MS;
-      LOGF("WIFI", ">>> CLIENT CONNECTED | MAC=%02X:%02X:%02X:%02X:%02X:%02X | Pausing ADC %dms | Heap=%u",
+      LOGF("WIFI", ">>> CLIENT CONNECTED | MAC=%02X:%02X:%02X:%02X:%02X:%02X | Heap=%u",
            info.wifi_ap_staconnected.mac[0], info.wifi_ap_staconnected.mac[1],
            info.wifi_ap_staconnected.mac[2], info.wifi_ap_staconnected.mac[3],
            info.wifi_ap_staconnected.mac[4], info.wifi_ap_staconnected.mac[5],
-           WIFI_CONNECT_GRACE_MS, ESP.getFreeHeap());
+           ESP.getFreeHeap());
       break;
     case ARDUINO_EVENT_WIFI_AP_STAIPASSIGNED:
       touchActivity();
@@ -70,7 +84,11 @@ static void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
 void startWifiPortal() {
   if (wifiActive) return;
   bleStopAndFree();
-  LOGF("WIFI", "Initializing SoftAP (Heap=%u)...", ESP.getFreeHeap());
+  if (pcScanRunning) {
+    WiFi.scanDelete();
+    pcScanRunning = false;
+  }
+  LOGF("WIFI", "Initializing SoftAP+STA (Heap=%u)...", ESP.getFreeHeap());
 
   if (!wifiEventsAttached) {
     WiFi.onEvent(onWiFiEvent);
@@ -78,7 +96,9 @@ void startWifiPortal() {
   }
 
   WiFi.persistent(false);
-  WiFi.mode(WIFI_AP);
+  // WIFI_AP_STA allows scanning for ProCharger SSID even while portal is open
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.disconnect(false, false);
   WiFi.setSleep(false);
 
   const char* passToUse = (strlen(cfg.wifiPass) >= 8) ? cfg.wifiPass : DEFAULT_WIFI_PASS;
@@ -97,12 +117,143 @@ void startWifiPortal() {
   LOGF("HTTP", "WebServer listening at http://%s", WiFi.softAPIP().toString().c_str());
 }
 
-void stopWifiPortal() {
-  if (!wifiActive) return;
-  LOGF("WIFI", "Stopping WebServer and SoftAP...");
-  server.stop();
-  WiFi.mode(WIFI_OFF);
-  wifiActive = false;
+void stopWifiPortal(bool keepStaForProcharger) {
+  if (pcScanRunning) {
+    WiFi.scanDelete();
+    pcScanRunning = false;
+  }
+  if (wifiActive) {
+    LOGF("WIFI", "Stopping WebServer and SoftAP (keepSta=%d)...", keepStaForProcharger);
+    server.stop();
+    WiFi.softAPdisconnect(true);
+    wifiActive = false;
+  }
+
+  if (keepStaForProcharger) {
+    WiFi.persistent(false);
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect(false, false);
+    // Modem sleep MUST be enabled on ESP32-S3 so Wi-Fi STA and OBD BLE share the 2.4GHz radio cleanly
+    WiFi.setSleep(true);
+    WiFi.setTxPower(DEFAULT_WIFI_TX_PWR);
+    LOGF("WIFI", "STA coexistence mode active for ProCharger scan (SSID='%s')", cfg.prochargerSsid);
+  } else {
+    WiFi.mode(WIFI_OFF);
+  }
+}
+
+void triggerProchargerScanNow() {
+  pcManualScanReq = true;
+  pcLastScanMs = 0;
+  LOGF("PROCHG", "Manual ProCharger Wi-Fi scan requested (target='%s')", cfg.prochargerSsid);
+}
+
+void updateProchargerWifiScan() {
+  if (sim.enabled) {
+    pcWifiFound   = sim.pcFound;
+    pcWifiRssi    = sim.pcFound ? -55 : -100;
+    pcScanRunning = false;
+    return;
+  }
+
+  // 1. Poll in-progress async scan (non-blocking)
+  if (pcScanRunning) {
+    int16_t res = WiFi.scanComplete();
+    if (res == WIFI_SCAN_RUNNING) {
+      if (hasElapsed(pcScanStartMs, 5000)) {
+        LOGF("PROCHG", "Async Wi-Fi scan timed out — resetting");
+        WiFi.scanDelete();
+        pcScanRunning = false;
+        pcLastScanMs  = millis();
+      }
+      return;
+    }
+
+    pcScanRunning = false;
+    pcLastScanMs  = millis();
+    pcScanCount++;
+
+    if (res >= 0) {
+      bool foundNow = false;
+      int  bestRssi = -127;
+      for (int16_t i = 0; i < res; i++) {
+        String ssid = WiFi.SSID(i);
+        int    rssi = WiFi.RSSI(i);
+        if (ssid.equalsIgnoreCase(cfg.prochargerSsid) && rssi >= (int)cfg.pcMinRssi) {
+          foundNow = true;
+          if (rssi > bestRssi) bestRssi = rssi;
+        }
+      }
+      WiFi.scanDelete();
+
+      if (foundNow) {
+        pcMissStreak = 0;
+        pcWifiRssi   = bestRssi;
+        bool wasFound = pcWifiFound;
+        pcWifiFound  = true;
+        LOGF("PROCHG", "FOUND '%s' (RSSI=%d dBm, nets=%d)", cfg.prochargerSsid, bestRssi, (int)res);
+        if (!wasFound && sysMode == SYS_DRIVING && cfg.pcAutoDetect && !cfg.prochargerMode && !cfg.liveTestMode) {
+          startPerfModeAnimation();
+        }
+      } else {
+        pcMissStreak++;
+        uint8_t needed = max((uint8_t)1, cfg.pcMissCount);
+        if (pcMissStreak >= needed) {
+          if (pcWifiFound) {
+            LOGF("PROCHG", "LOST '%s' after %u missed scans", cfg.prochargerSsid, pcMissStreak);
+          }
+          pcWifiFound = false;
+          pcWifiRssi  = -100;
+        }
+      }
+    } else {
+      WiFi.scanDelete();
+      LOGF("PROCHG", "Wi-Fi scan returned err=%d", (int)res);
+    }
+    return;
+  }
+
+  // 2. Decide whether to launch a new non-blocking async scan
+  if (strlen(cfg.prochargerSsid) == 0) return;
+
+  bool wantPeriodic = false;
+  if (sysMode == SYS_DRIVING) {
+    wantPeriodic = cfg.pcAutoDetect || cfg.liveTestMode;
+  } else if (sysMode == SYS_OFF_AWAKE) {
+    // While parked with SoftAP open, scan periodically only if Live Test Mode is ON (or manual request)
+    wantPeriodic = cfg.liveTestMode && !inWifiConnectGrace();
+  }
+
+  if (!pcManualScanReq && !wantPeriodic) return;
+
+  uint32_t interval = max((uint32_t)3000, cfg.pcScanIntMs);
+  if (!pcManualScanReq && pcLastScanMs != 0 && !hasElapsed(pcLastScanMs, interval)) return;
+
+  // Never collide with active BLE scan, BLE connect, or in-flight OBD GATT transaction
+  if (!wifiActive && isBleBusyForWifiScan()) return;
+
+  // Ensure STA interface is enabled without disturbing SoftAP or BLE coexistence
+  wifi_mode_t curMode = WiFi.getMode();
+  if (wifiActive) {
+    if (curMode != WIFI_AP_STA) WiFi.mode(WIFI_AP_STA);
+  } else {
+    if (curMode != WIFI_STA) {
+      WiFi.mode(WIFI_STA);
+      WiFi.disconnect(false, false);
+      WiFi.setSleep(true);
+    }
+  }
+
+  pcManualScanReq = false;
+  // Async active scan, 70ms max per channel -> ~750ms total, non-blocking, BLE stays connected
+  int16_t st = WiFi.scanNetworks(true, false, false, 70);
+  if (st == WIFI_SCAN_RUNNING) {
+    pcScanRunning = true;
+    pcScanStartMs = millis();
+  } else {
+    pcLastScanMs = millis();
+    LOGF("PROCHG", "Async scan start returned %d", (int)st);
+  }
 }
 
 void enterDrivingMode() {
@@ -112,18 +263,21 @@ void enterDrivingMode() {
   rsStage = RS_NONE;
   setRedLed(false);
   setGreenLed(false);
+  resetObdConnectBanner();
+  resetLiveTestPage();
   startTurnOnAnimation();
 
   if (!wifiKeylessOverride && !sim.enabled) {
-    stopWifiPortal();
+    bool keepSta = (cfg.pcAutoDetect || cfg.liveTestMode) && (strlen(cfg.prochargerSsid) > 0);
+    stopWifiPortal(keepSta);
     bleInitStack();
   }
 }
 
 void enterSleepMode() {
-  if (wifiKeylessOverride || sim.enabled) return;
+  if (wifiKeylessOverride || sim.enabled || cfg.liveTestMode) return;
   LOGF("MODE", "Idle timeout reached -> Entering SLEEP (lightSleep=%d)", cfg.enableLightSleep);
-  stopWifiPortal();
+  stopWifiPortal(false);
   bleStopAndFree();
   cancelLcdAnimation();
   setLcdBacklight(false);
@@ -150,7 +304,7 @@ void runLightSleepCycle() {
   if (!cfg.enableLightSleep) {
     uint32_t waitStart = millis();
     while (!hasElapsed(waitStart, cfg.secLedIntMs)) {
-      if (updateDebounced(inDoor) || updateDebounced(inLock) || updateDebounced(inBlinker)) {
+      if (updateDebounced(inDoor) || updateDebounced(inLock) || updateDebounced(inBlinker, cfg.blinkDebounceMs)) {
         wakeFromSleepMode();
         return;
       }
